@@ -1,4 +1,4 @@
-.PHONY: all build test test-core test-e2e-linux test-e2e-tauri test-windows-cross test-playwright test-e2e-live test-e2e-all check-macos clean
+.PHONY: all build package package-all install-local test test-core test-e2e-linux test-e2e-tauri test-windows-cross test-playwright test-e2e-live test-e2e-all check-macos clean
 
 all: build test
 
@@ -6,6 +6,15 @@ build:
 	npm run ui:build
 	cargo build --workspace
 	cargo build -p cite-track-desktop --features custom-protocol
+
+package:
+	./scripts/package-release.sh
+
+package-all:
+	./scripts/package-release.sh --with-windows-cross
+
+install-local:
+	./scripts/install-local-linux.sh
 
 test-core:
 	cargo test --workspace

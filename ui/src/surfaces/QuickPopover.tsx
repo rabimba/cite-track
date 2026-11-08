@@ -70,7 +70,7 @@ export const QuickPopover: React.FC<{
           </button>
         </div>
 
-        {/* CiteBar-style All-Time vs 5-Year Summary Card + Histogram */}
+        {/* All-Time vs 5-Year Summary Card + Histogram */}
         <div className="card" style={{ padding: '12px 14px' }}>
           <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'baseline' }}>
             <div>
@@ -102,7 +102,7 @@ export const QuickPopover: React.FC<{
             </div>
           </div>
 
-          {/* CiteBar All vs 5-Year + Independent Compact Strip */}
+          {/* All vs 5-Year + Independent Compact Strip */}
           <div
             className="tnum"
             style={{
@@ -137,7 +137,7 @@ export const QuickPopover: React.FC<{
           )}
         </div>
 
-        {/* CiteBar-style Time-Machine Slider */}
+        {/* Historical Time-Machine Slider */}
         {points.length > 1 && (
           <div className="card" style={{ padding: '9px 12px' }} data-testid="time-machine-box">
             <div style={{ display: 'flex', justifyContent: 'space-between', fontSize: 11.5, marginBottom: 4 }}>

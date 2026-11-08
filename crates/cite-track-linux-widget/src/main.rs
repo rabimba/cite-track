@@ -75,7 +75,7 @@ mod linux_app {
     #[derive(Parser, Debug, Clone)]
     #[command(
         name = "cite-track-linux-widget",
-        about = "Native GTK4 + Cairo Desktop Widget, CiteBar Menu Card & D-Bus Daemon"
+        about = "Native GTK4 + Cairo Desktop Widget, Menu Bar Quick Card & D-Bus Daemon"
     )]
     pub struct WidgetArgs {
         #[arg(long, value_enum)]
@@ -85,7 +85,7 @@ mod linux_app {
         #[arg(long, default_value_t = 0)]
         pub lens: u8,
 
-        /// Open a compact CiteBar-style Menu Bar Popover Card instead of the wallpaper widget
+        /// Open a compact Menu Bar Popover Quick Card instead of the wallpaper widget
         #[arg(long, default_value_t = false)]
         pub popover: bool,
 
@@ -637,7 +637,7 @@ mod linux_app {
 
         menu_box.append(&gtk4::Separator::new(gtk4::Orientation::Horizontal));
 
-        let btn_card = gtk4::Button::with_label("Open CiteBar Quick Card");
+        let btn_card = gtk4::Button::with_label("Open Quick Summary Card");
         btn_card.add_css_class("flat");
         {
             let pop_ref = pop.clone();
@@ -1153,7 +1153,7 @@ mod linux_app {
         hdr.append(&studio_btn);
         card.append(&hdr);
 
-        // CiteBar-style 3-Column Metric Grid (All-Time vs 5-Year)
+        // 3-Column Metric Grid (All-Time vs 5-Year)
         let grid = gtk4::Box::new(gtk4::Orientation::Horizontal, 8);
         grid.set_homogeneous(true);
         grid.append(&build_stat_cell(

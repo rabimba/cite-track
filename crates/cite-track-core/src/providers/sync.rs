@@ -65,7 +65,7 @@ pub async fn sync_profile_with_date(
     db.upsert_profile(&fetched_profile)?;
     db.record_snapshot_and_papers(&snapshot, &fetched_papers)?;
 
-    // Automatic CiteBar-style Annual Year Snapshot on first refresh of each calendar year
+    // Automatic Annual Year Snapshot on first refresh of each calendar year
     let year_prefix = captured_date.get(0..4).unwrap_or("2026");
     let has_year_snap = db
         .list_snapshots(profile_id)?

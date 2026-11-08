@@ -76,7 +76,7 @@ impl CiteTrackService {
         self.endpoints = endpoints;
     }
 
-    /// Adds one or multiple Google Scholar links/IDs (pasted one per line, matching CiteBar).
+    /// Adds one or multiple Google Scholar links/IDs (pasted one per line).
     pub fn add_profiles_input(&self, multiline_input: &str) -> Result<Vec<Profile>> {
         let ids = extract_multiple_scholar_ids(multiline_input)?;
         let now = Utc::now().to_rfc3339();

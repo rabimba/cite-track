@@ -23,8 +23,8 @@
     font-feature-settings: "tnum";
 }
 
-/* CiteBar-style Rich Menu Bar Popover Card */
-.citetrack-citebar-card {
+/* Rich Menu Bar Popover Card */
+.citetrack-quick-card {
     width: 348px;
     spacing: 10px;
     padding: 4px 2px;

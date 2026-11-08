@@ -6,6 +6,7 @@
   "scripts": {
     "ui:build": "vite build --config ui/vite.config.ts",
     "ui:dev": "vite --config ui/vite.config.ts",
+    "package": "./scripts/package-release.sh",
     "test:e2e": "playwright test"
   },
   "dependencies": {

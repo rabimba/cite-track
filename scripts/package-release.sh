@@ -1,0 +1,377 @@
+#!/usr/bin/env bash
+set -euo pipefail
+
+ROOT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
+cd "$ROOT_DIR"
+
+VERSION=""
+WITH_WINDOWS_CROSS=0
+
+while [[ $# -gt 0 ]]; do
+  case "$1" in
+    --version)
+      VERSION="$2"
+      shift 2
+      ;;
+    --with-windows-cross)
+      WITH_WINDOWS_CROSS=1
+      shift
+      ;;
+    *)
+      echo "Unknown option: $1" >&2
+      echo "Usage: $0 [--version X.Y.Z] [--with-windows-cross]" >&2
+      exit 1
+      ;;
+  esac
+done
+
+if [[ -z "$VERSION" ]]; then
+  VERSION="$(grep -m1 '^version = ' Cargo.toml | sed -E 's/version = "([^"]+)"/\1/')"
+fi
+VERSION="${VERSION#v}"
+
+OUT_DIR="$ROOT_DIR/dist/releases"
+STAGE_ROOT="$ROOT_DIR/dist/staging"
+rm -rf "$STAGE_ROOT"
+mkdir -p "$OUT_DIR" "$STAGE_ROOT"
+
+HOST_OS="$(uname -s)"
+HOST_ARCH="$(uname -m)"
+
+echo "==> Packaging CiteTrack v${VERSION} on ${HOST_OS} (${HOST_ARCH})..."
+npm run ui:build
+
+package_linux() {
+  echo "==> Building optimized Linux release binaries..."
+  cargo build --release -p cite-track-cli -p cite-track-linux-widget
+  cargo build --release -p cite-track-desktop --features custom-protocol
+
+  local deb_arch="amd64"
+  case "$HOST_ARCH" in
+    x86_64|amd64) deb_arch="amd64" ;;
+    aarch64|arm64) deb_arch="arm64" ;;
+    *) deb_arch="$HOST_ARCH" ;;
+  esac
+
+  # 1. Unified Debian / Ubuntu .deb Installer
+  if command -v dpkg-deb >/dev/null 2>&1; then
+    echo "==> Building Debian/Ubuntu installer: citetrack_${VERSION}_${deb_arch}.deb..."
+    local deb_root="$STAGE_ROOT/deb/citetrack_${VERSION}_${deb_arch}"
+    mkdir -p \
+      "$deb_root/DEBIAN" \
+      "$deb_root/usr/bin" \
+      "$deb_root/usr/share/applications" \
+      "$deb_root/usr/share/icons/hicolor/32x32/apps" \
+      "$deb_root/usr/share/icons/hicolor/128x128/apps" \
+      "$deb_root/usr/share/icons/hicolor/256x256/apps" \
+      "$deb_root/usr/share/gnome-shell/extensions/citetrack@citetrack.org" \
+      "$deb_root/usr/share/plasma/plasmoids/org.citetrack.plasmoid"
+
+    install -m 0755 target/release/cite-track "$deb_root/usr/bin/cite-track"
+    install -m 0755 target/release/cite-track-linux-widget "$deb_root/usr/bin/cite-track-linux-widget"
+    install -m 0755 target/release/citetrack "$deb_root/usr/bin/citetrack"
+
+    if command -v strip >/dev/null 2>&1; then
+      strip "$deb_root/usr/bin/cite-track" "$deb_root/usr/bin/cite-track-linux-widget" "$deb_root/usr/bin/citetrack" || true
+    fi
+
+    install -m 0644 src-tauri/icons/32x32.png "$deb_root/usr/share/icons/hicolor/32x32/apps/org.citetrack.App.png"
+    install -m 0644 src-tauri/icons/128x128.png "$deb_root/usr/share/icons/hicolor/128x128/apps/org.citetrack.App.png"
+    install -m 0644 src-tauri/icons/icon.png "$deb_root/usr/share/icons/hicolor/256x256/apps/org.citetrack.App.png"
+
+    cp -r platforms/linux/gnome-extension/citetrack@citetrack.org/* \
+      "$deb_root/usr/share/gnome-shell/extensions/citetrack@citetrack.org/"
+    cp -r platforms/linux/kde-plasmoid/org.citetrack.plasmoid/* \
+      "$deb_root/usr/share/plasma/plasmoids/org.citetrack.plasmoid/"
+
+    cat > "$deb_root/usr/share/applications/org.citetrack.App.desktop" <<'EOF'
+[Desktop Entry]
+Type=Application
+Name=CiteTrack
+Comment=Academic Citation Tracker, Menu Bar Companion & Analytics Studio
+Exec=/usr/bin/cite-track --studio
+Icon=org.citetrack.App
+Terminal=false
+Categories=Science;Education;Utility;
+StartupWMClass=cite-track
+EOF
+
+    cat > "$deb_root/usr/share/applications/org.citetrack.Widget.desktop" <<'EOF'
+[Desktop Entry]
+Type=Application
+Name=CiteTrack Desktop Widget
+Comment=Minimal Click-to-Cycle Desktop Citation Widget
+Exec=/usr/bin/cite-track-linux-widget --preset compact
+Icon=org.citetrack.App
+Terminal=false
+Categories=Science;Education;Utility;
+EOF
+
+    local installed_kb
+    installed_kb="$(du -sk "$deb_root/usr" | awk '{print $1}')"
+
+    cat > "$deb_root/DEBIAN/control" <<EOF
+Package: citetrack
+Version: ${VERSION}
+Section: science
+Priority: optional
+Architecture: ${deb_arch}
+Installed-Size: ${installed_kb}
+Maintainer: CiteTrack Maintainers <maintainers@citetrack.org>
+Homepage: https://github.com/rabimba/cite-track
+Depends: libc6, libgtk-4-1, libadwaita-1-0, libwebkit2gtk-4.1-0, libayatana-appindicator3-1 | libappindicator3-1
+Description: Native academic citation tracker, desktop widget, and analytics studio
+ CiteTrack tracks Google Scholar citations locally in SQLite with a minimal
+ OS-native menu bar counter, click-to-cycle desktop widget, GNOME & KDE
+ panel extensions, and OpenAlex + Semantic Scholar citation intelligence.
+EOF
+
+    cat > "$deb_root/DEBIAN/postinst" <<'EOF'
+#!/bin/sh
+set -e
+if command -v update-desktop-database >/dev/null 2>&1; then
+  update-desktop-database -q /usr/share/applications || true
+fi
+if command -v gtk-update-icon-cache >/dev/null 2>&1; then
+  gtk-update-icon-cache -q -t -f /usr/share/icons/hicolor || true
+fi
+exit 0
+EOF
+    chmod 0755 "$deb_root/DEBIAN/postinst"
+
+    dpkg-deb --build --root-owner-group "$deb_root" "$OUT_DIR/citetrack_${VERSION}_${deb_arch}.deb"
+  fi
+
+  # 2. Portable Universal Linux Tarball (works on Fedora, Arch, openSUSE, Ubuntu without sudo)
+  echo "==> Building portable Linux bundle: citetrack-${VERSION}-linux-${HOST_ARCH}.tar.gz..."
+  local tar_dir_name="citetrack-${VERSION}-linux-${HOST_ARCH}"
+  local tar_root="$STAGE_ROOT/$tar_dir_name"
+  mkdir -p \
+    "$tar_root/bin" \
+    "$tar_root/share/icons" \
+    "$tar_root/share/gnome-extension/citetrack@citetrack.org" \
+    "$tar_root/share/kde-plasmoid/org.citetrack.plasmoid"
+
+  install -m 0755 target/release/cite-track "$tar_root/bin/cite-track"
+  install -m 0755 target/release/cite-track-linux-widget "$tar_root/bin/cite-track-linux-widget"
+  install -m 0755 target/release/citetrack "$tar_root/bin/citetrack"
+  if command -v strip >/dev/null 2>&1; then
+    strip "$tar_root/bin/cite-track" "$tar_root/bin/cite-track-linux-widget" "$tar_root/bin/citetrack" || true
+  fi
+  install -m 0644 src-tauri/icons/icon.png "$tar_root/share/icons/org.citetrack.App.png"
+  cp -r platforms/linux/gnome-extension/citetrack@citetrack.org/* \
+    "$tar_root/share/gnome-extension/citetrack@citetrack.org/"
+  cp -r platforms/linux/kde-plasmoid/org.citetrack.plasmoid/* \
+    "$tar_root/share/kde-plasmoid/org.citetrack.plasmoid/"
+  install -m 0644 README.md "$tar_root/README.md"
+
+  cat > "$tar_root/install.sh" <<'EOF'
+#!/usr/bin/env bash
+set -euo pipefail
+HERE="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+PREFIX="${PREFIX:-$HOME/.local}"
+
+mkdir -p "$PREFIX/bin" \
+  "$PREFIX/share/icons/hicolor/256x256/apps" \
+  "$PREFIX/share/applications" \
+  "$PREFIX/share/gnome-shell/extensions/citetrack@citetrack.org" \
+  "$PREFIX/share/plasma/plasmoids/org.citetrack.plasmoid"
+
+install -m 0755 "$HERE/bin/cite-track" "$PREFIX/bin/cite-track"
+install -m 0755 "$HERE/bin/cite-track-linux-widget" "$PREFIX/bin/cite-track-linux-widget"
+install -m 0755 "$HERE/bin/citetrack" "$PREFIX/bin/citetrack"
+install -m 0644 "$HERE/share/icons/org.citetrack.App.png" "$PREFIX/share/icons/hicolor/256x256/apps/org.citetrack.App.png"
+
+cp -r "$HERE/share/gnome-extension/citetrack@citetrack.org/"* \
+  "$PREFIX/share/gnome-shell/extensions/citetrack@citetrack.org/"
+cp -r "$HERE/share/kde-plasmoid/org.citetrack.plasmoid/"* \
+  "$PREFIX/share/plasma/plasmoids/org.citetrack.plasmoid/"
+
+cat > "$PREFIX/share/applications/org.citetrack.App.desktop" <<DESKTOP
+[Desktop Entry]
+Type=Application
+Name=CiteTrack
+Comment=Academic Citation Tracker, Menu Bar Companion & Analytics Studio
+Exec=$PREFIX/bin/cite-track --studio
+Icon=$PREFIX/share/icons/hicolor/256x256/apps/org.citetrack.App.png
+Terminal=false
+Categories=Science;Education;Utility;
+StartupWMClass=cite-track
+DESKTOP
+
+cat > "$PREFIX/share/applications/org.citetrack.Widget.desktop" <<DESKTOP
+[Desktop Entry]
+Type=Application
+Name=CiteTrack Desktop Widget
+Comment=Minimal Click-to-Cycle Desktop Citation Widget
+Exec=$PREFIX/bin/cite-track-linux-widget --preset compact
+Icon=$PREFIX/share/icons/hicolor/256x256/apps/org.citetrack.App.png
+Terminal=false
+Categories=Science;Education;Utility;
+DESKTOP
+
+echo "✅ CiteTrack installed to $PREFIX/bin/{cite-track,cite-track-linux-widget,citetrack}"
+echo "   Launch Studio:  $PREFIX/bin/cite-track --studio"
+echo "   Menu Bar mode:  $PREFIX/bin/cite-track --background &"
+echo "   Desktop Widget: $PREFIX/bin/cite-track-linux-widget --preset compact &"
+EOF
+  chmod 0755 "$tar_root/install.sh"
+
+  cat > "$tar_root/uninstall.sh" <<'EOF'
+#!/usr/bin/env bash
+set -euo pipefail
+PREFIX="${PREFIX:-$HOME/.local}"
+rm -f "$PREFIX/bin/cite-track" "$PREFIX/bin/cite-track-linux-widget" "$PREFIX/bin/citetrack"
+rm -f "$PREFIX/share/applications/org.citetrack.App.desktop" "$PREFIX/share/applications/org.citetrack.Widget.desktop"
+rm -f "$PREFIX/share/icons/hicolor/256x256/apps/org.citetrack.App.png"
+rm -rf "$PREFIX/share/gnome-shell/extensions/citetrack@citetrack.org"
+rm -rf "$PREFIX/share/plasma/plasmoids/org.citetrack.plasmoid"
+echo "✅ Removed CiteTrack binaries and desktop integrations from $PREFIX (your local SQLite data in ~/.local/share/CiteTrack was preserved)."
+EOF
+  chmod 0755 "$tar_root/uninstall.sh"
+
+  tar -C "$STAGE_ROOT" -czf "$OUT_DIR/${tar_dir_name}.tar.gz" "$tar_dir_name"
+
+  # 3. Standalone GNOME Shell Extension Bundle (.zip for `gnome-extensions install`)
+  if command -v zip >/dev/null 2>&1; then
+    echo "==> Building GNOME Shell Extension package: citetrack@citetrack.org.shell-extension.zip..."
+    (
+      cd "$ROOT_DIR/platforms/linux/gnome-extension/citetrack@citetrack.org"
+      rm -f "$OUT_DIR/citetrack@citetrack.org.shell-extension.zip"
+      zip -q -r "$OUT_DIR/citetrack@citetrack.org.shell-extension.zip" extension.js metadata.json stylesheet.css
+    )
+  fi
+}
+
+package_macos() {
+  echo "==> Building macOS release CLI & Tauri .app/.dmg bundle..."
+  local tauri_target_args=()
+  if rustup target list --installed | grep -q "aarch64-apple-darwin" && \
+     rustup target list --installed | grep -q "x86_64-apple-darwin"; then
+    tauri_target_args=(--target universal-apple-darwin)
+    cargo build --release --target aarch64-apple-darwin -p cite-track-cli
+    cargo build --release --target x86_64-apple-darwin -p cite-track-cli
+    mkdir -p "$STAGE_ROOT/macos-bin"
+    lipo -create \
+      target/aarch64-apple-darwin/release/citetrack \
+      target/x86_64-apple-darwin/release/citetrack \
+      -output "$STAGE_ROOT/macos-bin/citetrack"
+  else
+    cargo build --release -p cite-track-cli
+    mkdir -p "$STAGE_ROOT/macos-bin"
+    cp target/release/citetrack "$STAGE_ROOT/macos-bin/citetrack"
+  fi
+
+  npx tauri build "${tauri_target_args[@]}" --bundles app,dmg -- --features custom-protocol
+
+  local dmg_src
+  dmg_src="$(find target -path "*/release/bundle/dmg/*.dmg" | head -n 1 || true)"
+  if [[ -n "$dmg_src" ]]; then
+    cp "$dmg_src" "$OUT_DIR/CiteTrack_${VERSION}_macos.dmg"
+  fi
+
+  local app_src
+  app_src="$(find target -path "*/release/bundle/macos/*.app" -maxdepth 5 | head -n 1 || true)"
+  local mac_pkg_name="citetrack-${VERSION}-macos"
+  mkdir -p "$STAGE_ROOT/$mac_pkg_name"
+  if [[ -n "$app_src" ]]; then
+    cp -R "$app_src" "$STAGE_ROOT/$mac_pkg_name/"
+  fi
+  install -m 0755 "$STAGE_ROOT/macos-bin/citetrack" "$STAGE_ROOT/$mac_pkg_name/citetrack"
+  tar -C "$STAGE_ROOT" -czf "$OUT_DIR/${mac_pkg_name}.tar.gz" "$mac_pkg_name"
+}
+
+package_windows_native() {
+  echo "==> Building Windows 11 release CLI & NSIS/MSI installers..."
+  cargo build --release -p cite-track-cli
+  npx tauri build --bundles nsis,msi -- --features custom-protocol
+
+  local nsis_src
+  nsis_src="$(find target/release/bundle/nsis -name "*-setup.exe" 2>/dev/null | head -n 1 || true)"
+  if [[ -n "$nsis_src" ]]; then
+    cp "$nsis_src" "$OUT_DIR/CiteTrack_${VERSION}_windows_x64-setup.exe"
+  fi
+
+  local msi_src
+  msi_src="$(find target/release/bundle/msi -name "*.msi" 2>/dev/null | head -n 1 || true)"
+  if [[ -n "$msi_src" ]]; then
+    cp "$msi_src" "$OUT_DIR/CiteTrack_${VERSION}_windows_x64.msi"
+  fi
+
+  local win_zip_dir="$STAGE_ROOT/citetrack-${VERSION}-windows-x86_64"
+  mkdir -p "$win_zip_dir"
+  cp target/release/cite-track.exe "$win_zip_dir/cite-track.exe"
+  cp target/release/citetrack.exe "$win_zip_dir/citetrack.exe"
+  cp README.md "$win_zip_dir/README.md"
+  if command -v 7z >/dev/null 2>&1; then
+    (cd "$STAGE_ROOT" && 7z a -tzip "$OUT_DIR/citetrack-${VERSION}-windows-x86_64.zip" "citetrack-${VERSION}-windows-x86_64" >/dev/null)
+  elif command -v zip >/dev/null 2>&1; then
+    (cd "$STAGE_ROOT" && zip -q -r "$OUT_DIR/citetrack-${VERSION}-windows-x86_64.zip" "citetrack-${VERSION}-windows-x86_64")
+  elif command -v powershell.exe >/dev/null 2>&1; then
+    powershell.exe -NoProfile -Command "Compress-Archive -Force -Path '$win_zip_dir' -DestinationPath '$OUT_DIR/citetrack-${VERSION}-windows-x86_64.zip'"
+  fi
+}
+
+package_windows_cross_from_linux() {
+  echo "==> Cross-compiling Windows x86_64-pc-windows-msvc release CLI bundle via Docker..."
+  docker build -t citetrack-win-cross -f docker/Dockerfile.windows-cross .
+  docker run --rm \
+    -v "$ROOT_DIR":/workspace \
+    -v citetrack-cargo-reg:/usr/local/cargo/registry \
+    -v citetrack-xwin-cache:/root/.cache/cargo-xwin \
+    citetrack-win-cross \
+    cargo xwin build --release --target x86_64-pc-windows-msvc -p cite-track-cli
+
+  local win_dir="citetrack-${VERSION}-windows-x86_64-cli"
+  mkdir -p "$STAGE_ROOT/$win_dir"
+  cp target/x86_64-pc-windows-msvc/release/citetrack.exe "$STAGE_ROOT/$win_dir/citetrack.exe"
+  cp README.md "$STAGE_ROOT/$win_dir/README.md"
+  cat > "$STAGE_ROOT/$win_dir/install.ps1" <<'EOF'
+$ErrorActionPreference = "Stop"
+$Dest = Join-Path $env:LOCALAPPDATA "Programs\CiteTrack"
+New-Item -ItemType Directory -Force -Path $Dest | Out-Null
+Copy-Item -Force (Join-Path $PSScriptRoot "citetrack.exe") (Join-Path $Dest "citetrack.exe")
+$UserPath = [Environment]::GetEnvironmentVariable("Path", "User")
+if ($UserPath -notlike "*$Dest*") {
+    [Environment]::SetEnvironmentVariable("Path", "$UserPath;$Dest", "User")
+}
+Write-Host "Installed citetrack.exe to $Dest (restart PowerShell or run '$Dest\citetrack.exe studio')"
+EOF
+  (cd "$STAGE_ROOT" && zip -q -r "$OUT_DIR/${win_dir}.zip" "$win_dir")
+}
+
+case "$HOST_OS" in
+  Linux*)
+    package_linux
+    if [[ "$WITH_WINDOWS_CROSS" -eq 1 ]]; then
+      package_windows_cross_from_linux
+    fi
+    ;;
+  Darwin*)
+    package_macos
+    ;;
+  MINGW*|MSYS*|CYGWIN*)
+    package_windows_native
+    ;;
+  *)
+    echo "Unsupported host OS: $HOST_OS" >&2
+    exit 1
+    ;;
+esac
+
+# Generate SHA-256 Checksums
+(
+  cd "$OUT_DIR"
+  rm -f SHA256SUMS.txt
+  if command -v sha256sum >/dev/null 2>&1; then
+    sha256sum * > SHA256SUMS.txt
+  elif command -v shasum >/dev/null 2>&1; then
+    shasum -a 256 * > SHA256SUMS.txt
+  fi
+)
+
+rm -rf "$STAGE_ROOT"
+
+echo ""
+echo "✅ Redistributable packages ready in $OUT_DIR:"
+ls -lh "$OUT_DIR"

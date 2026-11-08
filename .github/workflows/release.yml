@@ -1,0 +1,126 @@
+name: CiteTrack Release Packages (Linux .deb/.tar.gz, macOS .dmg, Windows .exe/.msi)
+
+on:
+  push:
+    tags:
+      - 'v*'
+  workflow_dispatch:
+    inputs:
+      version:
+        description: 'Release version (e.g. 0.1.0)'
+        required: false
+        default: '0.1.0'
+
+permissions:
+  contents: write
+
+jobs:
+  package-linux:
+    name: Package Linux (.deb + .tar.gz + GNOME Extension .zip)
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+      - name: Install Native Dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y \
+            libgtk-4-dev libadwaita-1-dev libwebkit2gtk-4.1-dev \
+            libayatana-appindicator3-dev libx11-dev zip dpkg-dev
+      - name: Build Linux Redistributables
+        run: |
+          npm ci
+          VER="${GITHUB_REF_NAME#v}"
+          if [[ "$GITHUB_EVENT_NAME" == "workflow_dispatch" ]]; then
+            VER="${{ inputs.version }}"
+          fi
+          ./scripts/package-release.sh --version "$VER"
+      - uses: actions/upload-artifact@v4
+        with:
+          name: packages-linux
+          path: |
+            dist/releases/*.deb
+            dist/releases/*.tar.gz
+            dist/releases/*.zip
+
+  package-macos:
+    name: Package macOS Universal (.dmg + .app + CLI)
+    runs-on: macos-15
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: aarch64-apple-darwin,x86_64-apple-darwin
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+      - name: Build macOS Universal Redistributables
+        run: |
+          npm ci
+          VER="${GITHUB_REF_NAME#v}"
+          if [[ "$GITHUB_EVENT_NAME" == "workflow_dispatch" ]]; then
+            VER="${{ inputs.version }}"
+          fi
+          ./scripts/package-release.sh --version "$VER"
+      - uses: actions/upload-artifact@v4
+        with:
+          name: packages-macos
+          path: |
+            dist/releases/*.dmg
+            dist/releases/*.tar.gz
+
+  package-windows:
+    name: Package Windows 11 (NSIS -setup.exe + .msi + .zip)
+    runs-on: windows-2022
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+      - name: Build Windows 11 Redistributables
+        shell: bash
+        run: |
+          npm ci
+          VER="${GITHUB_REF_NAME#v}"
+          if [[ "$GITHUB_EVENT_NAME" == "workflow_dispatch" ]]; then
+            VER="${{ inputs.version }}"
+          fi
+          ./scripts/package-release.sh --version "$VER"
+      - uses: actions/upload-artifact@v4
+        with:
+          name: packages-windows
+          path: |
+            dist/releases/*.exe
+            dist/releases/*.msi
+            dist/releases/*.zip
+
+  publish-github-release:
+    name: Publish Unified Checksums & GitHub Release
+    needs: [package-linux, package-macos, package-windows]
+    runs-on: ubuntu-24.04
+    steps:
+      - name: Download All OS Packages
+        uses: actions/download-artifact@v4
+        with:
+          path: release-assets
+          merge-multiple: true
+      - name: Compute Unified SHA256SUMS.txt
+        run: |
+          cd release-assets
+          sha256sum * > SHA256SUMS.txt
+          cat SHA256SUMS.txt
+      - name: Upload Combined Release Artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: citetrack-all-os-installers
+          path: release-assets/*
+      - name: Publish GitHub Release (on tag push)
+        if: startsWith(github.ref, 'refs/tags/v')
+        uses: softprops/action-gh-release@v2
+        with:
+          generate_release_notes: true
+          files: release-assets/*

@@ -681,7 +681,7 @@ pub fn run_desktop(start_in_background: bool) {
                         .set_activation_policy(tauri::ActivationPolicy::Accessory);
                 }
             }
-            // Auto-dismiss CiteBar Quick Card when clicking outside (unless in 3-window screenshot E2E mode)
+            // Auto-dismiss Quick Summary Card when clicking outside (unless in 3-window screenshot E2E mode)
             WindowEvent::Focused(false) if window.label() == "popover" && !is_e2e_all_windows => {
                 let _ = window.hide();
             }
@@ -761,7 +761,7 @@ pub fn run_desktop(start_in_background: bool) {
                     )
                 });
 
-            // Build Native CiteBar-Style System Tray / Menu Bar Dropdown
+            // Build Native System Tray / Menu Bar Summary Dropdown
             let i_header = MenuItem::with_id(app, "popover_hdr", &init_hdr, true, None::<&str>)?;
             let i_metrics =
                 MenuItem::with_id(app, "popover_metrics", &init_metrics, true, None::<&str>)?;
@@ -807,7 +807,7 @@ pub fn run_desktop(start_in_background: bool) {
             let i_popover = MenuItem::with_id(
                 app,
                 "popover",
-                "📊 Open CiteBar Card (Yearly Chart + Time Machine)",
+                "📊 Open Quick Card (Yearly Chart + Time Machine)",
                 true,
                 None::<&str>,
             )?;

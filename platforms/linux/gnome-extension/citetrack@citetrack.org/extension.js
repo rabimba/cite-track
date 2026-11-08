@@ -10,7 +10,7 @@ import * as PopupMenu from 'resource:///org/gnome/shell/ui/popupMenu.js';
 
 export default class CiteTrackExtension extends Extension {
     enable() {
-        // Pure CiteBar menu-bar-only default; user can toggle wallpaper card from the menu
+        // Menu-bar-only default; user can toggle wallpaper card from the menu
         this._showDesktopWidget = false;
         this._wallpaperLens = 0;
         this._snapshot = null;
@@ -87,9 +87,9 @@ export default class CiteTrackExtension extends Extension {
         pillBox.add_child(this._topBarDeltaBadge);
         this._indicator.add_child(pillBox);
 
-        // CiteBar-style Rich Popover Card inside GNOME PopupMenu
+        // Rich Popover Quick Card inside GNOME PopupMenu
         const cardItem = new PopupMenu.PopupBaseMenuItem({reactive: false, can_focus: false});
-        const cardCol = new St.BoxLayout({vertical: true, style_class: 'citetrack-citebar-card'});
+        const cardCol = new St.BoxLayout({vertical: true, style_class: 'citetrack-quick-card'});
 
         // 1. Header Row: Author + Subtitle + Sync + Studio
         const headerRow = new St.BoxLayout({
@@ -130,7 +130,7 @@ export default class CiteTrackExtension extends Extension {
         headerRow.add_child(studioBtn);
         cardCol.add_child(headerRow);
 
-        // 2. CiteBar 3-Box Metric Grid (All-Time vs 5y)
+        // 2. 3-Box Metric Grid (All-Time vs 5y)
         const statGrid = new St.BoxLayout({style_class: 'citetrack-cb-grid'});
         const makeStatBox = (lblText) => {
             const box = new St.BoxLayout({vertical: true, x_expand: true, style_class: 'citetrack-cb-stat-box'});
@@ -344,7 +344,7 @@ export default class CiteTrackExtension extends Extension {
                 this._topBarDeltaBadge.visible = false;
             }
 
-            // CiteBar Popover Card Header
+            // Popover Quick Card Header
             this._cbTitle.text = snap.display_name || 'CiteTrack';
             this._cbSubtitle.text = snap.subtitle || 'Google Scholar';
 
