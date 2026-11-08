@@ -1,0 +1,12 @@
+FROM rust:trixie
+
+RUN dpkg --add-architecture amd64 && \
+    apt-get update && \
+    apt-get install -y --no-install-recommends \
+      clang lld llvm curl ca-certificates wine wine64 fonts-dejavu-core procps && \
+    rm -rf /var/lib/apt/lists/*
+
+RUN rustup target add x86_64-pc-windows-msvc && \
+    cargo install --locked cargo-xwin
+
+WORKDIR /workspace

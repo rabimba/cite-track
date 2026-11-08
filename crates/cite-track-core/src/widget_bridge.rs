@@ -1,0 +1,318 @@
+use crate::analytics::{build_profile_analytics, format_int_thousands, truncate_str};
+use crate::db::Database;
+use crate::error::Result;
+use crate::models::{MenuBarFormat, WidgetPaperItem, WidgetSnapshot, WidgetYearBar};
+use chrono::{NaiveDate, Utc};
+use std::path::{Path, PathBuf};
+
+pub fn format_menu_bar_label(
+    format: MenuBarFormat,
+    total_citations: i64,
+    delta: i64,
+    h_index: i64,
+) -> String {
+    let total_str = format_int_thousands(total_citations);
+    match format {
+        MenuBarFormat::TotalAndDelta => {
+            if delta > 0 {
+                format!("{total_str} +{delta}")
+            } else if delta < 0 {
+                format!("{total_str} {delta}")
+            } else {
+                total_str
+            }
+        }
+        MenuBarFormat::TotalAndHIndex => format!("{total_str} · h{h_index}"),
+        MenuBarFormat::TotalOnly => total_str,
+        MenuBarFormat::DeltaOnly => {
+            if delta > 0 {
+                format!("+{delta}")
+            } else {
+                "0".to_string()
+            }
+        }
+        MenuBarFormat::MinimalIconUntilChange => {
+            if delta > 0 {
+                format!("+{delta}")
+            } else {
+                String::new()
+            }
+        }
+    }
+}
+
+pub fn build_widget_snapshot(db: &Database, reference_date: NaiveDate) -> Result<WidgetSnapshot> {
+    let settings = db.get_settings()?;
+    let profiles = db.list_profiles()?;
+    let groups = db.list_group_summaries(reference_date)?;
+
+    // Check if active_target_id selects a Lab Group ("group:<id>")
+    if let Some(target) = &settings.active_target_id {
+        if let Some(gid) = target.strip_prefix("group:") {
+            if let Some(gs) = groups.iter().find(|g| g.group.id == gid) {
+                let formatted_total = format_int_thousands(gs.total_citations);
+                let formatted_delta = if gs.delta_30d >= 0 {
+                    format!("+{}", format_int_thousands(gs.delta_30d))
+                } else {
+                    format_int_thousands(gs.delta_30d)
+                };
+                let menu_bar_text = format_menu_bar_label(
+                    settings.menu_bar_format,
+                    gs.total_citations,
+                    gs.delta_30d,
+                    gs.combined_h_index,
+                );
+                return Ok(WidgetSnapshot {
+                    schema_version: 1,
+                    generated_at: Utc::now().to_rfc3339(),
+                    target_id: target.clone(),
+                    display_name: gs.group.name.clone(),
+                    subtitle: format!(
+                        "{} scholars · {} papers",
+                        gs.member_count, gs.unique_papers_count
+                    ),
+                    scholar_url: String::new(),
+                    menu_bar_text,
+                    total_citations: gs.total_citations,
+                    total_citations_5y: gs.total_citations,
+                    formatted_total,
+                    delta_7d: gs.delta_30d,
+                    delta_30d: gs.delta_30d,
+                    formatted_delta,
+                    h_index: gs.combined_h_index,
+                    h_index_5y: gs.combined_h_index,
+                    i10_index: 0,
+                    i10_index_5y: 0,
+                    independent_ratio_pct: 100.0,
+                    current_year_label: reference_date.format("%Y").to_string(),
+                    current_year_citations: gs.delta_30d.max(0),
+                    yearly_counts: Vec::new(),
+                    sparkline_points: vec![0.4, 0.5, 0.6, 0.75, 0.85, 1.0],
+                    sparkline_labels: Vec::new(),
+                    h_index_road_line: format!("Combined group h-index {}", gs.combined_h_index),
+                    rising_topic: None,
+                    notable_headline: format!(
+                        "{:+} group citations in the last 30 days",
+                        gs.delta_30d
+                    ),
+                    highlighted_papers: Vec::new(),
+                });
+            }
+        }
+    }
+
+    let selected_profile = settings
+        .active_target_id
+        .as_ref()
+        .and_then(|id| profiles.iter().find(|p| &p.id == id))
+        .or_else(|| profiles.iter().find(|p| p.is_primary))
+        .or_else(|| profiles.first());
+
+    let Some(profile) = selected_profile else {
+        return Ok(WidgetSnapshot {
+            schema_version: 1,
+            generated_at: Utc::now().to_rfc3339(),
+            target_id: "unconfigured".to_string(),
+            display_name: "CiteTrack".to_string(),
+            subtitle: "Add a Google Scholar profile to start".to_string(),
+            scholar_url: String::new(),
+            menu_bar_text: "CiteTrack".to_string(),
+            total_citations: 0,
+            total_citations_5y: 0,
+            formatted_total: "0".to_string(),
+            delta_7d: 0,
+            delta_30d: 0,
+            formatted_delta: "+0".to_string(),
+            h_index: 0,
+            h_index_5y: 0,
+            i10_index: 0,
+            i10_index_5y: 0,
+            independent_ratio_pct: 100.0,
+            current_year_label: reference_date.format("%Y").to_string(),
+            current_year_citations: 0,
+            yearly_counts: Vec::new(),
+            sparkline_points: vec![0.0, 0.0, 0.0, 0.0],
+            sparkline_labels: Vec::new(),
+            h_index_road_line: "Paste your Google Scholar URL in Studio".to_string(),
+            rising_topic: None,
+            notable_headline: "Waiting for first profile sync".to_string(),
+            highlighted_papers: Vec::new(),
+        });
+    };
+
+    let snap = db.latest_snapshot(&profile.id)?;
+    let analytics = build_profile_analytics(db, &profile.id, reference_date)?;
+    let papers = db.list_papers(&profile.id)?;
+    let events = db.list_notable_events(&profile.id, 3)?;
+
+    let total = snap.as_ref().map(|s| s.total_citations).unwrap_or(0);
+    let total_5y = snap.as_ref().map(|s| s.total_citations_5y).unwrap_or(0);
+    let h_idx = snap.as_ref().map(|s| s.h_index).unwrap_or(0);
+    let h_idx_5y = snap.as_ref().map(|s| s.h_index_5y).unwrap_or(0);
+    let i10_idx = snap.as_ref().map(|s| s.i10_index).unwrap_or(0);
+    let i10_idx_5y = snap.as_ref().map(|s| s.i10_index_5y).unwrap_or(0);
+
+    let yearly_counts: Vec<WidgetYearBar> = if let Some(s) = &snap {
+        let tail: Vec<_> = s.yearly_counts.iter().rev().take(6).collect();
+        tail.into_iter()
+            .rev()
+            .map(|(y, &c)| WidgetYearBar {
+                year: y.clone(),
+                count: c,
+            })
+            .collect()
+    } else {
+        Vec::new()
+    };
+    let (current_year_label, current_year_citations) = yearly_counts
+        .last()
+        .map(|b| (b.year.clone(), b.count))
+        .unwrap_or_else(|| (reference_date.format("%Y").to_string(), 0));
+
+    let formatted_total = format_int_thousands(total);
+    let formatted_delta = if analytics.delta_30d >= 0 {
+        format!("+{}", format_int_thousands(analytics.delta_30d))
+    } else {
+        format_int_thousands(analytics.delta_30d)
+    };
+    let menu_bar_text =
+        format_menu_bar_label(settings.menu_bar_format, total, analytics.delta_30d, h_idx);
+
+    // Build normalized 8-12 point sparkline from historical snapshots or yearly histogram
+    let history = db.list_snapshots(&profile.id)?;
+    let daily_hist: Vec<_> = history.into_iter().filter(|s| !s.is_year_snapshot).collect();
+    let (raw_series, labels): (Vec<i64>, Vec<String>) = if daily_hist.len() >= 3 {
+        let tail: Vec<_> = daily_hist.into_iter().rev().take(12).collect();
+        let ordered: Vec<_> = tail.into_iter().rev().collect();
+        (
+            ordered.iter().map(|s| s.total_citations).collect(),
+            ordered.iter().map(|s| s.captured_date.clone()).collect(),
+        )
+    } else if let Some(s) = &snap {
+        let tail: Vec<_> = s.yearly_counts.iter().rev().take(8).collect();
+        let ordered: Vec<_> = tail.into_iter().rev().collect();
+        (
+            ordered.iter().map(|(_, v)| **v).collect(),
+            ordered.iter().map(|(k, _)| (*k).clone()).collect(),
+        )
+    } else {
+        (vec![0, 0, 0, 0], Vec::new())
+    };
+
+    let sparkline_points = normalize_sparkline(&raw_series);
+
+    let rising_topic = analytics.topic_momentum.first().map(|t| {
+        if t.delta_30d > 0 {
+            format!("{} (+{})", t.topic, t.delta_30d)
+        } else {
+            t.topic.clone()
+        }
+    });
+
+    let notable_headline = if let Some(ev) = events.first() {
+        ev.title.clone()
+    } else if let Some(cited_p) = papers.iter().find(|p| p.recent_delta > 0) {
+        format!(
+            "↑ +{} on \"{}\"",
+            cited_p.recent_delta,
+            truncate_str(&cited_p.title, 34)
+        )
+    } else {
+        analytics.h_index_plan.summary_line.clone()
+    };
+
+    // Prioritize starred papers first, then recently cited, then top cited
+    let mut highlighted: Vec<&crate::models::Paper> =
+        papers.iter().filter(|p| p.is_starred).collect();
+    for p in papers.iter().filter(|p| !p.is_starred && p.recent_delta > 0) {
+        if highlighted.len() < 4 {
+            highlighted.push(p);
+        }
+    }
+    for p in papers.iter().filter(|p| !p.is_starred && p.recent_delta == 0) {
+        if highlighted.len() < 4 {
+            highlighted.push(p);
+        }
+    }
+
+    let highlighted_papers = highlighted
+        .into_iter()
+        .take(4)
+        .map(|p| WidgetPaperItem {
+            id: p.id.clone(),
+            title: truncate_str(&p.title, 48),
+            citations: p.citation_count,
+            delta: p.recent_delta,
+            is_starred: p.is_starred,
+        })
+        .collect();
+
+    Ok(WidgetSnapshot {
+        schema_version: 1,
+        generated_at: Utc::now().to_rfc3339(),
+        target_id: profile.id.clone(),
+        display_name: profile.display_name.clone(),
+        subtitle: if profile.affiliation.is_empty() {
+            "Google Scholar".to_string()
+        } else {
+            truncate_str(&profile.affiliation, 42)
+        },
+        scholar_url: profile.scholar_url.clone(),
+        menu_bar_text,
+        total_citations: total,
+        total_citations_5y: total_5y,
+        formatted_total,
+        delta_7d: analytics.delta_7d,
+        delta_30d: analytics.delta_30d,
+        formatted_delta,
+        h_index: h_idx,
+        h_index_5y: h_idx_5y,
+        i10_index: i10_idx,
+        i10_index_5y: i10_idx_5y,
+        independent_ratio_pct: analytics.independent_ratio_pct,
+        current_year_label,
+        current_year_citations,
+        yearly_counts,
+        sparkline_points,
+        sparkline_labels: labels,
+        h_index_road_line: analytics.h_index_plan.summary_line,
+        rising_topic,
+        notable_headline,
+        highlighted_papers,
+    })
+}
+
+pub fn default_widget_snapshot_path() -> PathBuf {
+    Database::default_data_dir().join("widget_snapshot.json")
+}
+
+pub fn write_widget_snapshot_atomic<P: AsRef<Path>>(
+    snapshot: &WidgetSnapshot,
+    dest: P,
+) -> Result<()> {
+    let dest_path = dest.as_ref();
+    if let Some(parent) = dest_path.parent() {
+        std::fs::create_dir_all(parent)?;
+    }
+    let tmp_path = dest_path.with_extension("json.tmp");
+    let payload = serde_json::to_vec_pretty(snapshot)?;
+    std::fs::write(&tmp_path, payload)?;
+    std::fs::rename(&tmp_path, dest_path)?;
+    Ok(())
+}
+
+pub fn normalize_sparkline(values: &[i64]) -> Vec<f64> {
+    if values.is_empty() {
+        return vec![0.2, 0.2, 0.2, 0.2];
+    }
+    let min_v = *values.iter().min().unwrap_or(&0);
+    let max_v = *values.iter().max().unwrap_or(&0);
+    if max_v == min_v {
+        return vec![0.5; values.len().max(2)];
+    }
+    let span = (max_v - min_v) as f64;
+    values
+        .iter()
+        .map(|&v| (((v - min_v) as f64 / span) * 1000.0).round() / 1000.0)
+        .collect()
+}

@@ -1,0 +1,35 @@
+[workspace]
+resolver = "2"
+members = [
+    "crates/cite-track-core",
+    "crates/cite-track-os",
+    "crates/cite-track-cli",
+    "crates/cite-track-linux-widget",
+    "src-tauri",
+]
+
+[workspace.package]
+version = "0.1.0"
+edition = "2021"
+license = "MIT"
+authors = ["CiteTrack Contributors"]
+repository = "https://github.com/rabimba/cite-track"
+
+[workspace.dependencies]
+serde = { version = "1.0", features = ["derive"] }
+serde_json = "1.0"
+chrono = { version = "0.4", features = ["serde"] }
+thiserror = "2.0"
+anyhow = "1.0"
+tokio = { version = "1.40", features = ["rt-multi-thread", "macros", "time", "sync", "net", "fs", "signal"] }
+tracing = "0.1"
+tracing-subscriber = { version = "0.3", features = ["env-filter"] }
+rusqlite = { version = "0.32", features = ["bundled", "chrono"] }
+reqwest = { version = "0.12", default-features = false, features = ["json", "rustls-tls", "gzip"] }
+scraper = "0.20"
+sha2 = "0.10"
+hex = "0.4"
+url = "2.5"
+rand = "0.8"
+dirs = "5.0"
+resvg = "0.44"

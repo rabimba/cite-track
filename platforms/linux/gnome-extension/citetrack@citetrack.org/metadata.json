@@ -1,0 +1,8 @@
+{
+  "uuid": "citetrack@citetrack.org",
+  "name": "CiteTrack — Citation Counter & Desktop Widget",
+  "description": "Minimalist academic citation counter in the GNOME Top Bar plus a seamless wallpaper-layer desktop widget.",
+  "version": 1,
+  "shell-version": ["45", "46", "47", "48"],
+  "url": "https://github.com/rabimba/cite-track"
+}

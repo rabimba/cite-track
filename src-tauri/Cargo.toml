@@ -1,0 +1,32 @@
+[package]
+name = "cite-track-desktop"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[[bin]]
+name = "cite-track"
+path = "src/main.rs"
+
+[lib]
+name = "cite_track_desktop_lib"
+path = "src/lib.rs"
+
+[features]
+default = []
+custom-protocol = ["tauri/custom-protocol"]
+
+[build-dependencies]
+tauri-build = { version = "2.0", features = [] }
+
+[dependencies]
+cite-track-core = { path = "../crates/cite-track-core" }
+cite-track-os = { path = "../crates/cite-track-os" }
+tauri = { version = "2.2", features = ["tray-icon", "macos-private-api", "image-png"] }
+serde.workspace = true
+serde_json.workspace = true
+tokio.workspace = true
+anyhow.workspace = true
+tracing.workspace = true
+tracing-subscriber.workspace = true
+clap = { version = "4.5", features = ["derive"] }

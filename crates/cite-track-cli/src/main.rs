@@ -1,0 +1,292 @@
+mod mock_server;
+mod studio_server;
+
+use anyhow::Result;
+use cite_track_core::{models::ShareCardTheme, CiteTrackService};
+use clap::{Parser, Subcommand, ValueEnum};
+use serde_json::json;
+use std::path::PathBuf;
+
+#[derive(Parser)]
+#[command(name = "citetrack", version, about = "CiteTrack CLI, Waybar bridge & E2E harness")]
+struct Cli {
+    #[command(subcommand)]
+    command: Commands,
+}
+
+#[derive(Clone, Copy, ValueEnum)]
+enum StatusFormat {
+    Plain,
+    Json,
+    Waybar,
+}
+
+#[derive(Clone, Copy, ValueEnum)]
+enum CliCardTheme {
+    Record,
+    Night,
+    Gazette,
+    Certificate,
+    Glass,
+}
+
+impl From<CliCardTheme> for ShareCardTheme {
+    fn from(v: CliCardTheme) -> Self {
+        match v {
+            CliCardTheme::Record => ShareCardTheme::Record,
+            CliCardTheme::Night => ShareCardTheme::Night,
+            CliCardTheme::Gazette => ShareCardTheme::Gazette,
+            CliCardTheme::Certificate => ShareCardTheme::Certificate,
+            CliCardTheme::Glass => ShareCardTheme::Glass,
+        }
+    }
+}
+
+#[derive(Subcommand)]
+enum Commands {
+    /// Add one or more Google Scholar profile URLs or IDs
+    Add {
+        /// Scholar URLs or User IDs
+        inputs: Vec<String>,
+        /// Immediately sync after adding
+        #[arg(long, default_value_t = true, action = clap::ArgAction::Set)]
+        sync: bool,
+    },
+    /// Create or update a Lab / Collaborator profile group
+    Group {
+        #[arg(long)]
+        name: String,
+        #[arg(long, value_delimiter = ',')]
+        members: Vec<String>,
+        #[arg(long, default_value_t = true, action = clap::ArgAction::Set)]
+        dedup: bool,
+    },
+    /// Sync tracked profiles politely
+    Sync {
+        #[arg(long)]
+        profile: Option<String>,
+        #[arg(long)]
+        date: Option<String>,
+    },
+    /// Print glanceable status for terminals, tmux, Waybar, or Polybar
+    Status {
+        #[arg(long, value_enum, default_value_t = StatusFormat::Plain)]
+        format: StatusFormat,
+    },
+    /// Display rich citation analytics, topic momentum & Road to h+1
+    Analytics {
+        #[arg(long)]
+        profile: Option<String>,
+    },
+    /// Render a high-DPI PNG or SVG Milestone Share Card
+    ShareCard {
+        #[arg(long)]
+        profile: String,
+        #[arg(long, value_enum, default_value_t = CliCardTheme::Night)]
+        theme: CliCardTheme,
+        #[arg(long)]
+        out: PathBuf,
+    },
+    /// Export full local history to portable JSON
+    ExportJson {
+        #[arg(long)]
+        out: PathBuf,
+    },
+    /// Non-destructively merge-import portable JSON history
+    ImportJson {
+        #[arg(long = "in")]
+        input: PathBuf,
+    },
+    /// Generate LaTeX CV macros (.tex) and/or Tenure Impact Markdown (.md)
+    ExportCv {
+        #[arg(long)]
+        profile: String,
+        #[arg(long)]
+        latex: Option<PathBuf>,
+        #[arg(long)]
+        markdown: Option<PathBuf>,
+    },
+    /// Start deterministic mock Scholar + OpenAlex + Semantic Scholar server for E2E tests
+    ServeMock {
+        #[arg(long, default_value_t = 18940)]
+        port: u16,
+    },
+    /// Start local Studio API & static UI server
+    ServeStudio {
+        #[arg(long, default_value_t = 18941)]
+        port: u16,
+        #[arg(long)]
+        ui_dir: Option<PathBuf>,
+    },
+}
+
+#[tokio::main]
+async fn main() -> Result<()> {
+    tracing_subscriber::fmt()
+        .with_env_filter(
+            tracing_subscriber::EnvFilter::try_from_default_env()
+                .unwrap_or_else(|_| "warn".into()),
+        )
+        .init();
+
+    let cli = Cli::parse();
+
+    match cli.command {
+        Commands::ServeMock { port } => {
+            let addr = format!("127.0.0.1:{port}");
+            let listener = tokio::net::TcpListener::bind(&addr).await?;
+            println!("Mock Scholar/OpenAlex/S2 server listening on http://{addr}");
+            axum::serve(listener, mock_server::build_mock_router()).await?;
+        }
+        Commands::ServeStudio { port, ui_dir } => {
+            let svc = CiteTrackService::open_default()?;
+            let addr = format!("127.0.0.1:{port}");
+            let listener = tokio::net::TcpListener::bind(&addr).await?;
+            println!("CiteTrack Studio server listening on http://{addr}");
+            axum::serve(
+                listener,
+                studio_server::build_studio_api_router(svc, ui_dir),
+            )
+            .await?;
+        }
+        Commands::Add { inputs, sync } => {
+            let svc = CiteTrackService::open_default()?;
+            let joined = inputs.join("\n");
+            let profiles = svc.add_profiles_input(&joined)?;
+            for p in &profiles {
+                println!("Added profile: {} ({})", p.id, p.scholar_url);
+            }
+            if sync {
+                let rep = svc.sync_all(None).await?;
+                if let Ok(ws) = svc.get_widget_snapshot(None) {
+                    let _ = cite_track_os::sync_all_os_widget_bridges(&ws);
+                }
+                println!(
+                    "Synced {} profile(s), {:+} new citations.",
+                    rep.synced_profiles, rep.total_new_citations
+                );
+            }
+        }
+        Commands::Group {
+            name,
+            members,
+            dedup,
+        } => {
+            let svc = CiteTrackService::open_default()?;
+            let grp = svc.create_or_update_group(None, &name, members, dedup)?;
+            println!("Saved group '{}' ({}) with {} members", grp.name, grp.id, grp.member_profile_ids.len());
+        }
+        Commands::Sync { profile, date } => {
+            let svc = CiteTrackService::open_default()?;
+            let rep = if let Some(pid) = profile {
+                svc.sync_profile(&pid, date.as_deref()).await?
+            } else {
+                svc.sync_all(date.as_deref()).await?
+            };
+            if let Ok(ws) = svc.get_widget_snapshot(None) {
+                let _ = cite_track_os::sync_all_os_widget_bridges(&ws);
+            }
+            println!(
+                "Synced {} profile(s) | New citations: {:+} | Events: {}",
+                rep.synced_profiles,
+                rep.total_new_citations,
+                rep.new_notable_events.len()
+            );
+        }
+        Commands::Status { format } => {
+            let svc = CiteTrackService::open_default()?;
+            let ws = svc.get_widget_snapshot(None)?;
+            match format {
+                StatusFormat::Plain => {
+                    println!(
+                        "{} | {} ({}) | h-index {} | i10 {} | {}",
+                        ws.display_name,
+                        ws.formatted_total,
+                        ws.formatted_delta,
+                        ws.h_index,
+                        ws.i10_index,
+                        ws.h_index_road_line
+                    );
+                }
+                StatusFormat::Json => {
+                    println!("{}", serde_json::to_string_pretty(&ws)?);
+                }
+                StatusFormat::Waybar => {
+                    let class = if ws.delta_30d > 0 { "has-delta" } else { "steady" };
+                    let tooltip = format!(
+                        "{}\nTotal: {} ({} 30d)\nh-index: {} · i10: {}\nIndependent: {:.1}%\n{}",
+                        ws.display_name,
+                        ws.formatted_total,
+                        ws.formatted_delta,
+                        ws.h_index,
+                        ws.i10_index,
+                        ws.independent_ratio_pct,
+                        ws.notable_headline
+                    );
+                    println!(
+                        "{}",
+                        serde_json::to_string(&json!({
+                            "text": ws.menu_bar_text,
+                            "tooltip": tooltip,
+                            "class": class,
+                        }))?
+                    );
+                }
+            }
+        }
+        Commands::Analytics { profile } => {
+            let svc = CiteTrackService::open_default()?;
+            let dash = svc.get_dashboard_state(profile.as_deref(), None)?;
+            println!("{}", serde_json::to_string_pretty(&dash.analytics)?);
+        }
+        Commands::ShareCard {
+            profile,
+            theme,
+            out,
+        } => {
+            let svc = CiteTrackService::open_default()?;
+            if out.extension().and_then(|s| s.to_str()) == Some("svg") {
+                let svg = svc.render_share_card_svg(&profile, theme.into())?;
+                std::fs::write(&out, svg)?;
+            } else {
+                let png = svc.render_share_card_png_bytes(&profile, theme.into())?;
+                std::fs::write(&out, png)?;
+            }
+            println!("Wrote milestone share card to {}", out.display());
+        }
+        Commands::ExportJson { out } => {
+            let svc = CiteTrackService::open_default()?;
+            std::fs::write(&out, svc.export_json()?)?;
+            println!("Exported JSON history to {}", out.display());
+        }
+        Commands::ImportJson { input } => {
+            let svc = CiteTrackService::open_default()?;
+            let raw = std::fs::read_to_string(&input)?;
+            let summary = svc.import_json(&raw)?;
+            println!(
+                "Merged {} profiles, {} snapshots, {} papers, {} groups.",
+                summary.profiles_merged,
+                summary.snapshots_merged,
+                summary.papers_merged,
+                summary.groups_merged
+            );
+        }
+        Commands::ExportCv {
+            profile,
+            latex,
+            markdown,
+        } => {
+            let svc = CiteTrackService::open_default()?;
+            if let Some(tex_out) = latex {
+                std::fs::write(&tex_out, svc.export_latex_macros(&profile)?)?;
+                println!("Wrote LaTeX CV macros to {}", tex_out.display());
+            }
+            if let Some(md_out) = markdown {
+                std::fs::write(&md_out, svc.export_tenure_markdown(&profile)?)?;
+                println!("Wrote Tenure Impact Markdown to {}", md_out.display());
+            }
+        }
+    }
+
+    Ok(())
+}

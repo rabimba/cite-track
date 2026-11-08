@@ -1,0 +1,72 @@
+name: CiteTrack Multi-OS Native Build & E2E
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+
+jobs:
+  linux-native-e2e:
+    name: Linux Native (GTK4/Cairo Widget + Tauri + GNOME 46 + Playwright)
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+      - name: Install Linux Native Dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y \
+            libgtk-4-dev libadwaita-1-dev libwebkit2gtk-4.1-dev \
+            libayatana-appindicator3-dev libx11-dev xvfb dbus-x11
+      - name: Build UI & Run Core Workspace Tests
+        run: |
+          npm ci
+          npm run ui:build
+          cargo test --workspace
+      - name: Run Native Linux GTK4/Cairo & D-Bus E2E
+        run: ./scripts/test-e2e-linux.sh
+      - name: Run Playwright 3-OS Visual & Functional E2E
+        run: |
+          npx playwright install --with-deps chromium
+          npx playwright test
+      - name: Build Tauri Linux Bundles (.deb & .AppImage)
+        run: cargo build --release -p cite-track-desktop -p cite-track-linux-widget -p cite-track-cli
+
+  macos-native-e2e:
+    name: macOS Native (NSStatusItem + SwiftUI WidgetKit + Universal Binary)
+    runs-on: macos-15
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: aarch64-apple-darwin,x86_64-apple-darwin
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+      - name: Test SwiftUI WidgetKit Snapshot Model & Build Package
+        run: swift test --package-path platforms/macos/CiteTrackWidgets
+      - name: Build UI, Core Tests & macOS CiteTrack App
+        run: |
+          npm ci
+          npm run ui:build
+          cargo test -p cite-track-core -p cite-track-os -p cite-track-cli
+          cargo build --release -p cite-track-desktop -p cite-track-cli
+
+  windows-native-e2e:
+    name: Windows 11 Native (Win32 Acrylic/Mica + Tray + Adaptive Cards v1.6)
+    runs-on: windows-2022
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+      - name: Build UI, Test Core/Adaptive Cards & Build Windows .exe
+        run: |
+          npm ci
+          npm run ui:build
+          cargo test -p cite-track-core -p cite-track-os -p cite-track-cli
+          cargo build --release -p cite-track-desktop -p cite-track-cli

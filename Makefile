@@ -1,0 +1,38 @@
+.PHONY: all build test test-core test-e2e-linux test-e2e-tauri test-windows-cross test-playwright test-e2e-live test-e2e-all check-macos clean
+
+all: build test
+
+build:
+	npm run ui:build
+	cargo build --workspace
+	cargo build -p cite-track-desktop --features custom-protocol
+
+test-core:
+	cargo test --workspace
+
+check-macos:
+	rustup target add aarch64-apple-darwin
+	CC_aarch64_apple_darwin=true AR_aarch64_apple_darwin=true cargo check -p cite-track-core -p cite-track-os -p cite-track-cli --target aarch64-apple-darwin
+
+test-e2e-linux:
+	./scripts/test-e2e-linux.sh
+
+test-e2e-tauri:
+	./scripts/test-e2e-tauri-desktop.sh
+
+test-windows-cross:
+	./scripts/test-windows-cross.sh
+
+test-playwright:
+	npx playwright test
+
+test-e2e-live:
+	./scripts/test-e2e-live-network.sh
+
+test-e2e-all:
+	./scripts/run-full-e2e.sh
+
+test: test-core check-macos test-e2e-linux test-e2e-tauri test-playwright
+
+clean:
+	cargo clean

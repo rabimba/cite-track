@@ -1,0 +1,225 @@
+.citetrack-topbar-box {
+    spacing: 6px;
+    padding: 0 4px;
+}
+
+.citetrack-topbar-icon {
+    icon-size: 14px;
+    opacity: 0.85;
+}
+
+.citetrack-topbar-count {
+    font-weight: 600;
+    font-feature-settings: "tnum";
+}
+
+.citetrack-topbar-delta {
+    background-color: rgba(16, 185, 129, 0.22);
+    color: #34d399;
+    border-radius: 999px;
+    padding: 1px 7px;
+    font-size: 11px;
+    font-weight: 700;
+    font-feature-settings: "tnum";
+}
+
+/* CiteBar-style Rich Menu Bar Popover Card */
+.citetrack-citebar-card {
+    width: 348px;
+    spacing: 10px;
+    padding: 4px 2px;
+}
+
+.citetrack-cb-header {
+    spacing: 8px;
+}
+
+.citetrack-cb-title {
+    font-size: 14px;
+    font-weight: 700;
+}
+
+.citetrack-cb-subtitle {
+    font-size: 11px;
+    opacity: 0.68;
+}
+
+.citetrack-cb-btn {
+    background-color: rgba(128, 128, 145, 0.18);
+    border-radius: 8px;
+    padding: 4px 9px;
+    font-size: 11px;
+    font-weight: 700;
+}
+
+.citetrack-cb-btn:hover {
+    background-color: rgba(128, 128, 145, 0.30);
+}
+
+.citetrack-cb-btn-primary {
+    background-color: rgba(59, 130, 246, 0.85);
+    color: #ffffff;
+    border-radius: 8px;
+    padding: 4px 10px;
+    font-size: 11px;
+    font-weight: 700;
+}
+
+.citetrack-cb-btn-primary:hover {
+    background-color: rgba(59, 130, 246, 1.0);
+}
+
+.citetrack-cb-grid {
+    spacing: 7px;
+}
+
+.citetrack-cb-stat-box {
+    background-color: rgba(128, 128, 145, 0.12);
+    border-radius: 11px;
+    padding: 8px 10px;
+    spacing: 2px;
+}
+
+.citetrack-cb-stat-lbl {
+    font-size: 9.5px;
+    font-weight: 700;
+    opacity: 0.60;
+}
+
+.citetrack-cb-stat-val {
+    font-size: 18px;
+    font-weight: 800;
+    font-feature-settings: "tnum";
+}
+
+.citetrack-cb-stat-sub {
+    font-size: 10px;
+    opacity: 0.70;
+    font-feature-settings: "tnum";
+}
+
+.citetrack-cb-chart-wrap {
+    background-color: rgba(128, 128, 145, 0.10);
+    border-radius: 11px;
+    padding: 8px 10px;
+    spacing: 6px;
+}
+
+.citetrack-cb-bars-row {
+    spacing: 8px;
+    height: 76px;
+}
+
+.citetrack-cb-bar-col {
+    spacing: 3px;
+}
+
+.citetrack-cb-bar-count {
+    font-size: 9.5px;
+    font-weight: 700;
+    opacity: 0.80;
+    text-align: center;
+    font-feature-settings: "tnum";
+}
+
+.citetrack-cb-bar-fill {
+    background-color: rgba(96, 165, 250, 0.82);
+    border-radius: 4px;
+    min-width: 24px;
+}
+
+.citetrack-cb-bar-fill-active {
+    background-color: rgba(16, 185, 129, 0.95);
+    border-radius: 4px;
+    min-width: 24px;
+}
+
+.citetrack-cb-bar-year {
+    font-size: 9.5px;
+    opacity: 0.65;
+    text-align: center;
+    font-feature-settings: "tnum";
+}
+
+.citetrack-cb-road {
+    background-color: rgba(16, 185, 129, 0.15);
+    color: #34d399;
+    border-radius: 9px;
+    padding: 6px 10px;
+    font-size: 11.5px;
+    font-weight: 650;
+}
+
+.citetrack-cb-paper-row {
+    spacing: 8px;
+    padding: 3px 2px;
+}
+
+.citetrack-cb-paper-title {
+    font-size: 11.5px;
+}
+
+.citetrack-cb-paper-cite {
+    font-size: 11.5px;
+    font-weight: 700;
+    font-feature-settings: "tnum";
+}
+
+.citetrack-cb-paper-delta {
+    font-size: 11px;
+    font-weight: 700;
+    color: #34d399;
+    font-feature-settings: "tnum";
+}
+
+/* Optional GNOME Wallpaper Card */
+.citetrack-wallpaper-card {
+    width: 312px;
+    padding: 18px 20px;
+    border-radius: 18px;
+    background-color: rgba(18, 22, 31, 0.84);
+    border: 1px solid rgba(255, 255, 255, 0.12);
+    box-shadow: 0 12px 32px rgba(0, 0, 0, 0.28);
+    spacing: 6px;
+}
+
+.citetrack-card-toprow {
+    spacing: 8px;
+}
+
+.citetrack-card-author {
+    font-size: 12.5px;
+    font-weight: 600;
+    color: rgba(248, 250, 252, 0.80);
+}
+
+.citetrack-card-pill {
+    background-color: rgba(16, 185, 129, 0.18);
+    color: #34d399;
+    border-radius: 999px;
+    padding: 2px 9px;
+    font-size: 11.5px;
+    font-weight: 700;
+    font-feature-settings: "tnum";
+}
+
+.citetrack-card-hero {
+    font-size: 38px;
+    font-weight: 800;
+    color: #f8fafc;
+    font-feature-settings: "tnum";
+    margin-top: 2px;
+}
+
+.citetrack-card-metrics {
+    font-size: 12px;
+    font-weight: 500;
+    color: rgba(226, 232, 240, 0.76);
+    font-feature-settings: "tnum";
+}
+
+.citetrack-card-footer {
+    margin-top: 4px;
+    font-size: 11.5px;
+    color: rgba(148, 163, 184, 0.92);
+}

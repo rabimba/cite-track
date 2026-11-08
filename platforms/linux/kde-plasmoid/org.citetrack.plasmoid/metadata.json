@@ -1,0 +1,20 @@
+{
+    "KPlugin": {
+        "Authors": [
+            {
+                "Email": "citations@citetrack.org",
+                "Name": "CiteTrack Contributors"
+            }
+        ],
+        "Category": "Online Services",
+        "Description": "Minimalist academic citation counter and momentum widget for KDE Plasma Desktop & Panel",
+        "Icon": "accessories-dictionary",
+        "Id": "org.citetrack.plasmoid",
+        "License": "MIT",
+        "Name": "CiteTrack",
+        "Version": "0.1.0",
+        "Website": "https://github.com/rabimba/cite-track"
+    },
+    "KPackageStructure": "Plasma/Applet",
+    "X-Plasma-API-Minimum-Version": "6.0"
+}

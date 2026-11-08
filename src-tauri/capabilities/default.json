@@ -1,0 +1,7 @@
+{
+  "$schema": "../gen/schemas/desktop-schema.json",
+  "identifier": "default",
+  "description": "Default capability for CiteTrack windows",
+  "windows": ["studio", "popover", "widget"],
+  "permissions": ["core:default"]
+}
