@@ -10,9 +10,16 @@ let package = Package(
         .library(name: "CiteTrackWidgetKit", targets: ["CiteTrackWidgetKit"])
     ],
     targets: [
+        // Reusable widget model + views. No @main: linkable from tests and the appex.
         .target(
             name: "CiteTrackWidgetKit",
             path: "Sources/CiteTrackWidgets"
+        ),
+        // The WidgetKit extension entry point (@main). Built into the .appex.
+        .executableTarget(
+            name: "CiteTrackWidgetExtension",
+            dependencies: ["CiteTrackWidgetKit"],
+            path: "Sources/CiteTrackWidgetExtension"
         ),
         .testTarget(
             name: "CiteTrackWidgetKitTests",

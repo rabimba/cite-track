@@ -50,6 +50,23 @@ pub fn build_widget_snapshot(db: &Database, reference_date: NaiveDate) -> Result
     if let Some(target) = &settings.active_target_id {
         if let Some(gid) = target.strip_prefix("group:") {
             if let Some(gs) = groups.iter().find(|g| g.group.id == gid) {
+                // Compute honest group aggregates: delta_7d is the sum of each
+                // member's real 7-day delta, and current-year citations is the
+                // sum of members' latest yearly counts (not a 30d delta).
+                let mut delta_7d = 0i64;
+                let mut current_year_citations = 0i64;
+                let mut latest_year_label = reference_date.format("%Y").to_string();
+                for pid in &gs.group.member_profile_ids {
+                    delta_7d += db.compute_profile_delta_days(pid, 7, reference_date)?;
+                    if let Some(snap) = db.latest_snapshot(pid)? {
+                        if let Some((label, count)) =
+                            snap.yearly_counts.iter().max_by_key(|(y, _)| y.as_str())
+                        {
+                            latest_year_label = label.clone();
+                            current_year_citations += count;
+                        }
+                    }
+                }
                 let formatted_total = format_int_thousands(gs.total_citations);
                 let formatted_delta = if gs.delta_30d >= 0 {
                     format!("+{}", format_int_thousands(gs.delta_30d))
@@ -76,7 +93,7 @@ pub fn build_widget_snapshot(db: &Database, reference_date: NaiveDate) -> Result
                     total_citations: gs.total_citations,
                     total_citations_5y: gs.total_citations,
                     formatted_total,
-                    delta_7d: gs.delta_30d,
+                    delta_7d,
                     delta_30d: gs.delta_30d,
                     formatted_delta,
                     h_index: gs.combined_h_index,
@@ -84,8 +101,8 @@ pub fn build_widget_snapshot(db: &Database, reference_date: NaiveDate) -> Result
                     i10_index: 0,
                     i10_index_5y: 0,
                     independent_ratio_pct: 100.0,
-                    current_year_label: reference_date.format("%Y").to_string(),
-                    current_year_citations: gs.delta_30d.max(0),
+                    current_year_label: latest_year_label,
+                    current_year_citations,
                     yearly_counts: Vec::new(),
                     sparkline_points: vec![0.4, 0.5, 0.6, 0.75, 0.85, 1.0],
                     sparkline_labels: Vec::new(),
@@ -180,7 +197,10 @@ pub fn build_widget_snapshot(db: &Database, reference_date: NaiveDate) -> Result
 
     // Build normalized 8-12 point sparkline from historical snapshots or yearly histogram
     let history = db.list_snapshots(&profile.id)?;
-    let daily_hist: Vec<_> = history.into_iter().filter(|s| !s.is_year_snapshot).collect();
+    let daily_hist: Vec<_> = history
+        .into_iter()
+        .filter(|s| !s.is_year_snapshot)
+        .collect();
     let (raw_series, labels): (Vec<i64>, Vec<String>) = if daily_hist.len() >= 3 {
         let tail: Vec<_> = daily_hist.into_iter().rev().take(12).collect();
         let ordered: Vec<_> = tail.into_iter().rev().collect();
@@ -224,12 +244,18 @@ pub fn build_widget_snapshot(db: &Database, reference_date: NaiveDate) -> Result
     // Prioritize starred papers first, then recently cited, then top cited
     let mut highlighted: Vec<&crate::models::Paper> =
         papers.iter().filter(|p| p.is_starred).collect();
-    for p in papers.iter().filter(|p| !p.is_starred && p.recent_delta > 0) {
+    for p in papers
+        .iter()
+        .filter(|p| !p.is_starred && p.recent_delta > 0)
+    {
         if highlighted.len() < 4 {
             highlighted.push(p);
         }
     }
-    for p in papers.iter().filter(|p| !p.is_starred && p.recent_delta == 0) {
+    for p in papers
+        .iter()
+        .filter(|p| !p.is_starred && p.recent_delta == 0)
+    {
         if highlighted.len() < 4 {
             highlighted.push(p);
         }

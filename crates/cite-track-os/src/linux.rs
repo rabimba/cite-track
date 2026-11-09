@@ -165,17 +165,34 @@ pub mod imp {
         }
     }
 
-    pub fn set_linux_autostart(enable: bool, binary_path: &str) -> std::io::Result<()> {
-        let base_dir = if let Ok(override_dir) = std::env::var("CITETRACK_DATA_DIR") {
-            if !override_dir.trim().is_empty() {
-                Some(std::path::PathBuf::from(override_dir))
-            } else {
-                dirs::config_dir()
+    /// Escapes a string for use in a desktop-file `Exec=` value (spec quoting:
+    /// backslash, double quote, `$`, and backtick must be escaped).
+    fn escape_desktop_exec_arg(arg: &str) -> String {
+        let mut out = String::with_capacity(arg.len() + 2);
+        for c in arg.chars() {
+            match c {
+                '\\' | '"' | '$' | '`' => {
+                    out.push('\\');
+                    out.push(c);
+                }
+                _ => out.push(c),
             }
-        } else {
-            dirs::config_dir()
-        };
-        let Some(cfg) = base_dir else {
+        }
+        out
+    }
+
+    /// Test-only re-export of the pure Exec escaping helper.
+    #[doc(hidden)]
+    pub fn escape_desktop_exec_arg_for_test(arg: &str) -> String {
+        escape_desktop_exec_arg(arg)
+    }
+
+    pub fn set_linux_autostart(enable: bool, binary_path: &str) -> std::io::Result<()> {
+        // Always use the real per-user config dir for the autostart entry.
+        // CITETRACK_DATA_DIR only relocates *data*; honouring it here meant the
+        // .desktop file landed somewhere GNOME never scans, so autostart never
+        // worked whenever a data-dir override was active.
+        let Some(cfg) = dirs::config_dir() else {
             return Ok(());
         };
         let desktop_file = cfg.join("autostart").join("org.citetrack.App.desktop");
@@ -188,10 +205,11 @@ pub mod imp {
                  Type=Application\n\
                  Name=CiteTrack\n\
                  Comment=Academic Citation Tracker & Desktop Widget\n\
-                 Exec=\"{binary_path}\" --background\n\
+                 Exec=\"{}\" --background\n\
                  Terminal=false\n\
                  Categories=Science;Education;Utility;\n\
-                 X-GNOME-Autostart-enabled=true\n"
+                 X-GNOME-Autostart-enabled=true\n",
+                escape_desktop_exec_arg(binary_path)
             );
             std::fs::write(desktop_file, content)?;
         } else if desktop_file.exists() {

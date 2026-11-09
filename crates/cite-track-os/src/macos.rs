@@ -2,10 +2,15 @@ use cite_track_core::models::WidgetSnapshot;
 use std::path::PathBuf;
 
 pub fn macos_app_group_snapshot_path() -> Option<PathBuf> {
+    if let Ok(custom) = std::env::var("CITETRACK_MACOS_APP_GROUP_DIR") {
+        if !custom.trim().is_empty() {
+            return Some(PathBuf::from(custom).join("widget_snapshot.json"));
+        }
+    }
     dirs::home_dir().map(|h| {
         h.join("Library")
-            .join("Group Containers")
-            .join("group.org.citetrack.shared")
+            .join("Application Support")
+            .join("CiteTrack")
             .join("widget_snapshot.json")
     })
 }
@@ -52,6 +57,21 @@ pub mod imp {
         }
     }
 
+    /// Escapes a string for embedding in an XML plist `<string>` element.
+    fn xml_escape(s: &str) -> String {
+        s.replace('&', "&amp;")
+            .replace('<', "&lt;")
+            .replace('>', "&gt;")
+            .replace('"', "&quot;")
+            .replace('\'', "&apos;")
+    }
+
+    /// Test-only re-export of the pure XML escaping helper.
+    #[doc(hidden)]
+    pub fn xml_escape_for_test(s: &str) -> String {
+        xml_escape(s)
+    }
+
     pub fn set_macos_launch_agent(enable: bool, binary_path: &str) -> std::io::Result<()> {
         let Some(home) = dirs::home_dir() else {
             return Ok(());
@@ -73,14 +93,15 @@ pub mod imp {
     <string>org.citetrack.app</string>
     <key>ProgramArguments</key>
     <array>
-        <string>{binary_path}</string>
+        <string>{}</string>
         <string>--background</string>
     </array>
     <key>RunAtLoad</key>
     <true/>
 </dict>
 </plist>
-"#
+"#,
+                xml_escape(binary_path)
             );
             std::fs::write(plist_path, plist)?;
         } else if plist_path.exists() {

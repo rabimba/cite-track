@@ -23,6 +23,7 @@ export interface AppSettings {
   latex_metrics_path: string | null;
   enable_enrichment: boolean;
   active_target_id: string | null;
+  polite_pool_email: string | null;
 }
 
 export interface Profile {

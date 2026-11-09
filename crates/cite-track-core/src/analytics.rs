@@ -1,8 +1,8 @@
 use crate::db::{compute_h_index_from_counts, Database};
 use crate::error::Result;
 use crate::models::{
-    CitationAnalytics, CountryImpact, HIndexCandidatePaper, HIndexMilestonePlan,
-    InstitutionImpact, IntentBreakdown, Paper, TopicMomentum,
+    CitationAnalytics, CountryImpact, HIndexCandidatePaper, HIndexMilestonePlan, InstitutionImpact,
+    IntentBreakdown, Paper, TopicMomentum,
 };
 use chrono::NaiveDate;
 use std::collections::HashMap;
@@ -22,10 +22,7 @@ pub fn compute_h_index_milestone_plan(
     let current_h = explicit_h_index.unwrap_or_else(|| compute_h_index_from_counts(&counts));
     let target = current_h + 1;
 
-    let visible_already = sorted
-        .iter()
-        .filter(|p| p.citation_count >= target)
-        .count();
+    let visible_already = sorted.iter().filter(|p| p.citation_count >= target).count();
     let target_usize = target.max(1) as usize;
     let is_partial_bibliography = !sorted.is_empty() && sorted.len() < (current_h.max(0) as usize);
 
@@ -48,16 +45,17 @@ pub fn compute_h_index_milestone_plan(
                 rank: idx + 1,
             });
         }
-        let min_cites_needed = closest
-            .first()
-            .map(|c| c.needed_for_target)
-            .unwrap_or(1);
+        let min_cites_needed = closest.first().map(|c| c.needed_for_target).unwrap_or(1);
         let summary_line = if let Some(first) = closest.first() {
             let short_title = truncate_str(&first.title, 28);
             format!(
                 "+{} cite{} on \"{}\" to reach h{}",
                 first.needed_for_target,
-                if first.needed_for_target == 1 { "" } else { "s" },
+                if first.needed_for_target == 1 {
+                    ""
+                } else {
+                    "s"
+                },
                 short_title,
                 target
             )
@@ -125,7 +123,11 @@ pub fn compute_h_index_milestone_plan(
             format!(
                 "+{} cite{} on \"{}\" to reach h{}",
                 first.needed_for_target,
-                if first.needed_for_target == 1 { "" } else { "s" },
+                if first.needed_for_target == 1 {
+                    ""
+                } else {
+                    "s"
+                },
                 short_title,
                 target
             )
@@ -287,11 +289,13 @@ pub fn build_profile_analytics(
 
     let mut top_institutions: Vec<InstitutionImpact> = inst_counts
         .into_iter()
-        .map(|(institution, (country, citing_works_count))| InstitutionImpact {
-            institution,
-            country,
-            citing_works_count,
-        })
+        .map(
+            |(institution, (country, citing_works_count))| InstitutionImpact {
+                institution,
+                country,
+                citing_works_count,
+            },
+        )
         .collect();
     top_institutions.sort_by(|a, b| {
         b.citing_works_count
@@ -328,9 +332,7 @@ pub fn build_profile_analytics(
         delta_7d,
         delta_30d,
         delta_90d,
-        yearly_counts: latest_snap
-            .map(|s| s.yearly_counts)
-            .unwrap_or_default(),
+        yearly_counts: latest_snap.map(|s| s.yearly_counts).unwrap_or_default(),
         h_index_plan,
         topic_momentum,
         intent_breakdown: intents,

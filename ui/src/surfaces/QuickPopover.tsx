@@ -1,4 +1,4 @@
-import React, { useState } from 'react';
+import React, { useRef, useState } from 'react';
 import { openExternalUrl, openStudioWindow, scrubTimeMachine, setPaperStarred, syncNow } from '../api';
 import { YearlyHistogramSvg } from '../components/Charts';
 import type { DashboardState, TimeMachineState } from '../types';
@@ -10,12 +10,15 @@ export const QuickPopover: React.FC<{
   const [syncing, setSyncing] = useState(false);
   const [tmIndex, setTmIndex] = useState<number | null>(null);
   const [tmState, setTmState] = useState<TimeMachineState | null>(null);
+  // Monotonic request-id guard: only the latest scrub request may set tm state.
+  const tmReqId = useRef(0);
+  const [actionError, setActionError] = useState<string | null>(null);
 
   const snap = tmState?.snapshot ?? dashboard.latest_snapshot;
   const points = dashboard.time_machine_points;
   const sliderVal = tmIndex ?? Math.max(0, points.length - 1);
 
-  const handleSlider = async (idx: number) => {
+  const handleSlider = (idx: number) => {
     setTmIndex(idx);
     if (idx >= points.length - 1) {
       setTmState(null);
@@ -23,20 +26,42 @@ export const QuickPopover: React.FC<{
     }
     const pt = points[idx];
     if (pt) {
-      const historical = await scrubTimeMachine(pt.snapshot_id);
-      setTmState(historical);
+      // Ignore out-of-order scrub responses (slider drag races).
+      const reqId = ++tmReqId.current;
+      scrubTimeMachine(pt.snapshot_id)
+        .then((state) => {
+          if (reqId === tmReqId.current) setTmState(state);
+        })
+        .catch(() => {
+          if (reqId === tmReqId.current) setTmState(null);
+        });
     }
   };
 
   const handleSync = async () => {
     setSyncing(true);
     try {
-      await syncNow(dashboard.active_profile?.id);
+      const rep = await syncNow(dashboard.active_profile?.id);
       setTmIndex(null);
       setTmState(null);
       await onRefresh(dashboard.active_profile?.id);
+      setActionError(
+        rep.warnings.length > 0 ? rep.warnings.join(' · ') : null,
+      );
+    } catch (err) {
+      setActionError(`Sync failed: ${err instanceof Error ? err.message : String(err)}`);
     } finally {
       setSyncing(false);
+    }
+  };
+
+  const handleToggleStar = async (paperId: string, nextStarred: boolean) => {
+    try {
+      await setPaperStarred(paperId, nextStarred);
+      await onRefresh(dashboard.active_profile?.id);
+      setActionError(null);
+    } catch (err) {
+      setActionError(`Star toggle failed: ${err instanceof Error ? err.message : String(err)}`);
     }
   };
 
@@ -52,7 +77,12 @@ export const QuickPopover: React.FC<{
             className="select"
             style={{ flex: 1, fontWeight: 650 }}
             value={dashboard.active_profile?.id ?? ''}
-            onChange={(e) => onRefresh(e.target.value)}
+            onChange={(e) => {
+              // Reset time-machine view before switching profiles (matches Studio).
+              setTmIndex(null);
+              setTmState(null);
+              onRefresh(e.target.value);
+            }}
             aria-label="Select profile"
           >
             {dashboard.profiles.length === 0 && <option value="">No profile yet</option>}
@@ -69,6 +99,15 @@ export const QuickPopover: React.FC<{
             Studio
           </button>
         </div>
+        {actionError && (
+          <div
+            role="alert"
+            style={{ fontSize: 11.5, color: '#b91c1c', marginBottom: 6 }}
+            data-testid="popover-action-error"
+          >
+            {actionError}
+          </div>
+        )}
 
         {/* All-Time vs 5-Year Summary Card + Histogram */}
         <div className="card" style={{ padding: '12px 14px' }}>
@@ -188,10 +227,7 @@ export const QuickPopover: React.FC<{
             {dashboard.all_papers.slice(0, 5).map((p) => (
               <div key={p.id} className="list-row" style={{ padding: '6px 9px' }}>
                 <button
-                  onClick={async () => {
-                    await setPaperStarred(p.id, !p.is_starred);
-                    await onRefresh(dashboard.active_profile?.id);
-                  }}
+                  onClick={() => handleToggleStar(p.id, !p.is_starred)}
                   style={{
                     border: 'none',
                     background: 'transparent',
@@ -228,42 +264,59 @@ export const QuickPopover: React.FC<{
           </div>
         </div>
 
-        {/* Footer: Scholar Profile Link & Last Synced */}
-        {dashboard.active_profile && (
-          <div
-            style={{
-              display: 'flex',
-              justifyContent: 'space-between',
-              alignItems: 'center',
-              fontSize: 11,
-              color: 'var(--fg-muted)',
-              paddingTop: 2,
-            }}
-          >
-            <span>
-              {dashboard.active_profile.last_synced_at
-                ? `Synced ${dashboard.active_profile.last_synced_at.slice(0, 16).replace('T', ' ')}`
-                : 'Local SQLite ready'}
-            </span>
-            {dashboard.active_profile.scholar_url && (
-              <button
-                type="button"
-                onClick={() => openExternalUrl(dashboard.active_profile!.scholar_url)}
-                style={{
-                  border: 'none',
-                  background: 'transparent',
-                  padding: 0,
-                  cursor: 'pointer',
-                  color: 'var(--accent)',
-                  fontSize: 11,
-                  fontWeight: 650,
-                }}
-              >
-                Google Scholar ↗
-              </button>
-            )}
-          </div>
-        )}
+        {/* Footer: Scholar Profile Link, Last Synced & Author Contact */}
+        <div
+          style={{
+            display: 'flex',
+            justifyContent: 'space-between',
+            alignItems: 'center',
+            fontSize: 11,
+            color: 'var(--fg-muted)',
+            paddingTop: 2,
+            gap: 8,
+          }}
+        >
+          <span>
+            {dashboard.active_profile?.last_synced_at
+              ? `Synced ${dashboard.active_profile.last_synced_at.slice(0, 16).replace('T', ' ')}`
+              : 'Local SQLite ready'}{' '}
+            ·{' '}
+            <button
+              type="button"
+              onClick={() => openExternalUrl('https://rabimba.github.io')}
+              data-testid="popover-author-link"
+              style={{
+                border: 'none',
+                background: 'transparent',
+                padding: 0,
+                cursor: 'pointer',
+                color: 'var(--fg-secondary)',
+                fontSize: 10.5,
+                fontWeight: 600,
+              }}
+              title="Author: Rabimba Karanjai (https://rabimba.github.io)"
+            >
+              Rabimba Karanjai (rabimba.github.io) ↗
+            </button>
+          </span>
+          {dashboard.active_profile?.scholar_url && (
+            <button
+              type="button"
+              onClick={() => openExternalUrl(dashboard.active_profile!.scholar_url)}
+              style={{
+                border: 'none',
+                background: 'transparent',
+                padding: 0,
+                cursor: 'pointer',
+                color: 'var(--accent)',
+                fontSize: 11,
+                fontWeight: 650,
+              }}
+            >
+              Google Scholar ↗
+            </button>
+          )}
+        </div>
       </div>
     </div>
   );

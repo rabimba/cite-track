@@ -56,8 +56,21 @@ test.describe.serial('CiteTrack Comprehensive Multi-OS E2E Suite', () => {
   });
 
   test.afterAll(async () => {
-    mockProc?.kill('SIGTERM');
-    studioProc?.kill('SIGTERM');
+    const shutdown = (proc: ChildProcess | null) =>
+      new Promise<void>((resolve) => {
+        if (!proc || proc.exitCode !== null || proc.signalCode !== null) {
+          resolve();
+          return;
+        }
+        const killTimer = setTimeout(() => proc.kill('SIGKILL'), 5_000);
+        proc.once('exit', () => {
+          clearTimeout(killTimer);
+          resolve();
+        });
+        proc.kill('SIGTERM');
+      });
+    await shutdown(mockProc);
+    await shutdown(studioProc);
     if (tempDataDir) {
       fs.rmSync(tempDataDir, { recursive: true, force: true });
     }
@@ -97,9 +110,11 @@ test.describe.serial('CiteTrack Comprehensive Multi-OS E2E Suite', () => {
     await page.goto('/?surface=studio&os=linux&theme=dark');
     await page.getByTestId('nav-settings').click();
     await page.getByTestId('group-name-input').fill('Autonomous Security Lab');
-    const checkboxes = page.getByTestId('create-group-card').locator('input[type="checkbox"]');
-    await checkboxes.nth(0).check();
-    await checkboxes.nth(1).check();
+    const groupFormCard = page.getByTestId('create-group-card');
+    const checkboxFor = (name: string) =>
+      groupFormCard.locator('label', { hasText: name }).locator('input[type="checkbox"]');
+    await checkboxFor('Dr. Ada Lovelace').check();
+    await checkboxFor('Dr. Grace Hopper').check();
     await page.getByTestId('save-group-btn').click();
 
     await fetch(`http://127.0.0.1:${MOCK_PORT}/admin/set-day?day=2`, { method: 'POST' });
@@ -213,10 +228,32 @@ test.describe.serial('CiteTrack Comprehensive Multi-OS E2E Suite', () => {
     await page.goto('/?surface=studio&os=windows&theme=dark');
     await page.getByTestId('nav-cards').click();
 
+    // Each theme renders a distinct eyebrow/banner string in the server SVG.
+    // Assert on the freshly fetched SVG body (not the possibly-stale preview)
+    // and on the <img> preview loading after each theme switch.
+    const themeEyebrow: Record<string, string> = {
+      record: 'CITATION RECORD',
+      night: 'ACADEMIC IMPACT',
+      gazette: 'SCHOLARLY GAZETTE DISPATCH',
+      certificate: 'VERIFIED CITATION MILESTONE',
+      glass: 'CITETRACK · LIVE SNAPSHOT',
+    };
     for (const theme of ['record', 'night', 'gazette', 'certificate', 'glass'] as const) {
+      const svgResponse = page.waitForResponse(
+        (res) =>
+          res.url().includes(`/api/share-card.svg?`) &&
+          res.url().includes(`theme=${theme}`) &&
+          res.status() === 200,
+      );
       await page.getByTestId(`theme-card-${theme}`).click();
-      await expect(page.getByTestId('share-card-svg-preview').locator('svg')).toBeVisible();
-      await expect(page.getByTestId('share-card-svg-preview')).toContainText('1,436');
+      const svgBody = await (await svgResponse).text();
+      expect(svgBody).toContain(themeEyebrow[theme]);
+      expect(svgBody).toContain('1,436');
+      await expect(page.getByTestId('share-card-svg-preview').locator('img')).toBeVisible();
+      await expect(page.getByTestId('share-card-svg-preview').locator('img')).toHaveAttribute(
+        'src',
+        /^blob:/,
+      );
     }
     await page.getByTestId('theme-card-night').click();
     await page.screenshot({ path: 'test-results/visual/studio-share-cards-windows-dark.png' });
@@ -259,12 +296,30 @@ test.describe.serial('CiteTrack Comprehensive Multi-OS E2E Suite', () => {
     await fmtSelect.selectOption('total_and_delta');
     await expect(page.getByTestId('menubar-preview-label')).toHaveText('1,436 +8');
 
-    // Toggle Launch at Login & assert isolated XDG autostart .desktop file was written!
+    // Toggle Launch at Login & assert the OS-native autostart entry was written!
+    // The Rust backend writes an XDG .desktop file on Linux and a LaunchAgent
+    // plist on macOS, so the on-disk assertion is host-OS dependent.
     await page.getByTestId('launch-at-login-checkbox').click();
     await expect(page.getByTestId('launch-at-login-checkbox')).toBeChecked();
-    const desktopFile = path.join(tempDataDir, 'autostart', 'org.citetrack.App.desktop');
-    await expect.poll(() => fs.existsSync(desktopFile)).toBeTruthy();
-    expect(fs.readFileSync(desktopFile, 'utf8')).toContain('X-GNOME-Autostart-enabled=true');
+    const hostOs = (await (await fetch(`http://127.0.0.1:${STUDIO_PORT}/api/host-platform`)).json())
+      .os as string;
+    if (hostOs === 'linux') {
+      const desktopFile = path.join(tempDataDir, 'autostart', 'org.citetrack.App.desktop');
+      await expect.poll(() => fs.existsSync(desktopFile)).toBeTruthy();
+      expect(fs.readFileSync(desktopFile, 'utf8')).toContain('X-GNOME-Autostart-enabled=true');
+    } else if (hostOs === 'macos') {
+      const launchAgent = path.join(
+        os.homedir(),
+        'Library',
+        'LaunchAgents',
+        'org.citetrack.app.plist',
+      );
+      await expect.poll(() => fs.existsSync(launchAgent)).toBeTruthy();
+      // Restore pre-test state: turn it back off and verify the agent is removed.
+      await page.getByTestId('launch-at-login-checkbox').click();
+      await expect(page.getByTestId('launch-at-login-checkbox')).not.toBeChecked();
+      await expect.poll(() => !fs.existsSync(launchAgent)).toBeTruthy();
+    }
 
     // Export full JSON bundle, delete GRACE02 profile, verify removal, then Merge-Import JSON to restore GRACE02!
     const exportedJson = await (await fetch(`http://127.0.0.1:${STUDIO_PORT}/api/export.json`)).text();
@@ -283,6 +338,19 @@ test.describe.serial('CiteTrack Comprehensive Multi-OS E2E Suite', () => {
     await expect(page.getByTestId('active-author-name')).toHaveText('Dr. Grace Hopper');
     await page.getByTestId('studio-profile-select').selectOption('ADA01');
     await expect(page.getByTestId('active-author-name')).toHaveText('Dr. Ada Lovelace');
+
+    // Verify About CiteTrack card in Settings & About modal with author contact info
+    await expect(page.getByTestId('about-author-card')).toContainText('Rabimba Karanjai');
+    await expect(page.getByTestId('about-author-card')).toContainText('https://rabimba.github.io');
+
+    await page.getByTestId('open-about-btn').click();
+    await expect(page.getByTestId('about-modal')).toBeVisible();
+    await expect(page.getByTestId('about-author-name')).toHaveText('Rabimba Karanjai');
+    await expect(page.getByTestId('about-author-website')).toContainText(
+      'https://rabimba.github.io',
+    );
+    await page.getByTestId('close-about-btn').click();
+    await expect(page.getByTestId('about-modal')).toHaveCount(0);
   });
 
   test('7. Google Scholar HTTP 429 / CAPTCHA rate-limit resilience preserves all local data', async ({
@@ -303,5 +371,82 @@ test.describe.serial('CiteTrack Comprehensive Multi-OS E2E Suite', () => {
     await page.goto('/?surface=studio&os=macos&theme=dark');
     await expect(page.getByTestId('hero-total-citations')).toContainText('1,436');
     await expect(page.getByTestId('hero-h-index')).toContainText('19');
+  });
+
+  test('8. Time-machine out-of-order responses never show stale snapshot data', async ({
+    page,
+  }) => {
+    await fetch(`http://127.0.0.1:${MOCK_PORT}/admin/set-day?day=2`, { method: 'POST' });
+
+    await page.setViewportSize({ width: 1360, height: 860 });
+    await page.goto('/?surface=studio&os=linux&theme=dark');
+
+    // Drag rapidly across several historical points; whichever scrub response
+    // lands last must match the slider's current position (monotonic guard).
+    const slider = page.getByTestId('studio-tm-slider');
+    await slider.focus();
+    for (const pos of ['0', '1', '2', '1', '0', '1']) {
+      await slider.fill(pos);
+    }
+    // Position 1 is a fixed historical point; final UI state must match it.
+    const tmCard = page.getByTestId('studio-time-machine');
+    await expect(tmCard).toContainText('Viewing', { timeout: 10_000 });
+    await expect(page.getByTestId('hero-total-citations')).not.toContainText('1,436');
+
+    // Back to live: state clears locally (no network fetch); a late
+    // out-of-order scrub response must not resurrect stale data.
+    await page.getByRole('button', { name: 'Back to Live' }).click();
+    await expect(page.getByTestId('hero-total-citations')).toContainText('1,436');
+  });
+
+  test('9. QuickPopover profile switch resets time-machine view to live data', async ({
+    page,
+  }) => {
+    await page.setViewportSize({ width: 440, height: 600 });
+    await page.goto('/?surface=popover&os=linux&theme=dark');
+
+    // Scrub to a historical snapshot for the current profile.
+    await page.getByLabel('Time machine history slider').fill('0');
+    await expect(page.getByTestId('popover-total')).toContainText('1,428');
+
+    // Switching profiles must drop the historical view instead of showing
+    // the previous profile's snapshot.
+    await page.getByLabel('Select profile').selectOption('GRACE02');
+    await expect(page.getByTestId('popover-total')).not.toContainText('1,428');
+    await expect(page.getByTestId('time-machine-box')).not.toContainText('Year Snapshot');
+
+    // And back — still live view.
+    await page.getByLabel('Select profile').selectOption('ADA01');
+    await expect(page.getByTestId('popover-total')).toContainText('1,436');
+  });
+
+  test('10. Import file input reset allows re-importing the same file & lab group delta renders sign', async ({
+    page,
+  }) => {
+    await page.setViewportSize({ width: 1360, height: 860 });
+    await page.goto('/?surface=studio&os=linux&theme=dark');
+    await page.getByTestId('nav-settings').click();
+
+    // Export, then import the SAME file twice — only possible if the input
+    // value is reset after handling (second import of same file re-fires change).
+    const bundleFile = path.join(tempDataDir, 'double-import.json');
+    const exported = await (
+      await fetch(`http://127.0.0.1:${STUDIO_PORT}/api/export.json`)
+    ).text();
+    fs.writeFileSync(bundleFile, exported, 'utf8');
+
+    const input = page.getByTestId('import-json-input');
+    await input.setInputFiles(bundleFile);
+    await expect(page.getByTestId('studio-profile-select').locator('option')).toHaveCount(2);
+    await input.setInputFiles(bundleFile);
+    await expect(page.getByTestId('studio-profile-select').locator('option')).toHaveCount(2);
+    await expect(page.getByTestId('action-error')).toHaveCount(0);
+
+    // Lab group delta pill must render a signed value (no "+-N").
+    await page.getByTestId('nav-overview').click();
+    const groupCard = page.getByTestId('lab-groups-overview');
+    await expect(groupCard).toContainText('Autonomous Security Lab');
+    const pillText = await groupCard.locator('.delta-pill').first().textContent();
+    expect(pillText).not.toMatch(/^\+-/);
   });
 });

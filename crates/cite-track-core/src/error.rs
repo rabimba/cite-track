@@ -17,9 +17,6 @@ pub enum CiteTrackError {
     #[error("Profile not found: {0}")]
     ProfileNotFound(String),
 
-    #[error("Group not found: {0}")]
-    GroupNotFound(String),
-
     #[error("Parse error: {0}")]
     Parse(String),
 

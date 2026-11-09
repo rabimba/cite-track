@@ -1,6 +1,6 @@
-use crate::db::normalize_paper_title;
 use crate::error::Result;
 use crate::models::{CitingInstitution, CitingWork, Paper, PaperTopic, ProviderEndpoints};
+use crate::providers::match_fuzzy_title;
 use chrono::Utc;
 use reqwest::Client;
 use serde::Deserialize;
@@ -91,10 +91,13 @@ pub async fn enrich_paper_via_openalex(
     profile_author_name: &str,
 ) -> Result<Option<OpenAlexEnrichment>> {
     let base = endpoints.openalex_base_url.trim_end_matches('/');
-    let encoded_title = url::form_urlencoded::byte_serialize(paper.title.as_bytes()).collect::<String>();
+    let encoded_title =
+        url::form_urlencoded::byte_serialize(paper.title.as_bytes()).collect::<String>();
     let mut search_url = format!("{base}/works?search={encoded_title}&per-page=3");
     if let Some(email) = &endpoints.polite_pool_email {
-        search_url.push_str(&format!("&mailto={email}"));
+        let encoded_email =
+            url::form_urlencoded::byte_serialize(email.as_bytes()).collect::<String>();
+        search_url.push_str(&format!("&mailto={encoded_email}"));
     }
 
     let resp = client.get(&search_url).send().await?;
@@ -103,18 +106,14 @@ pub async fn enrich_paper_via_openalex(
     }
 
     let parsed: WorksResponse = resp.json().await?;
-    let target_norm = &paper.normalized_title;
-    let matched = parsed.results.into_iter().find(|w| {
-        w.title
-            .as_deref()
-            .map(|t| {
-                let n = normalize_paper_title(t);
-                n == *target_norm || n.contains(target_norm) || target_norm.contains(&n)
-            })
-            .unwrap_or(false)
-    });
-
-    let Some(work) = matched else {
+    let matched = match_fuzzy_title(
+        parsed
+            .results
+            .into_iter()
+            .filter_map(|mut w| w.title.take().map(|t| (t, w))),
+        &paper.normalized_title,
+    );
+    let Some((_matched_title, work)) = matched else {
         return Ok(None);
     };
 
@@ -142,9 +141,12 @@ pub async fn enrich_paper_via_openalex(
     }
 
     let short_id = work.id.rsplit('/').next().unwrap_or(&work.id).to_string();
-    let mut cites_url = format!("{base}/works?filter=cites:{short_id}&per-page=25&sort=publication_year:desc");
+    let mut cites_url =
+        format!("{base}/works?filter=cites:{short_id}&per-page=25&sort=publication_year:desc");
     if let Some(email) = &endpoints.polite_pool_email {
-        cites_url.push_str(&format!("&mailto={email}"));
+        let encoded_email =
+            url::form_urlencoded::byte_serialize(email.as_bytes()).collect::<String>();
+        cites_url.push_str(&format!("&mailto={encoded_email}"));
     }
 
     let mut citing_works = Vec::new();
@@ -162,7 +164,8 @@ pub async fn enrich_paper_via_openalex(
                         .filter_map(|a| a.author.as_ref()?.display_name.clone())
                         .collect();
 
-                    let is_self = is_author_overlap(&authors, &paper.authors_text, profile_author_name);
+                    let is_self =
+                        is_author_overlap(&authors, &paper.authors_text, profile_author_name);
 
                     let mut institutions: Vec<CitingInstitution> = Vec::new();
                     for auth in &cw.authorships {
@@ -184,7 +187,8 @@ pub async fn enrich_paper_via_openalex(
                         .and_then(|s| s.display_name)
                         .unwrap_or_default();
 
-                    let det_id = crate::providers::deterministic_citing_work_id(&paper.id, &cw_title);
+                    let det_id =
+                        crate::providers::deterministic_citing_work_id(&paper.id, &cw_title);
 
                     citing_works.push(CitingWork {
                         id: det_id,

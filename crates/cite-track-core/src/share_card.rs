@@ -111,7 +111,10 @@ pub fn generate_share_card_svg(
     ));
     let total_str = format_int_thousands(snapshot.total_citations);
     let delta_sign = if analytics.delta_30d >= 0 { "+" } else { "" };
-    let delta_str = format!("{delta_sign}{} (30d)", format_int_thousands(analytics.delta_30d));
+    let delta_str = format!(
+        "{delta_sign}{} (30d)",
+        format_int_thousands(analytics.delta_30d)
+    );
     let indep_str = format!("{:.1}%", analytics.independent_ratio_pct);
     let top_topic = analytics
         .topic_momentum
@@ -275,11 +278,10 @@ pub fn render_tray_badge_rgba(total_citations: i64, delta_30d: i64) -> Result<(V
         label = xml_escape(&label),
     );
 
-    let mut opt = usvg::Options {
+    let opt = usvg::Options {
         fontdb: shared_fontdb(),
         ..usvg::Options::default()
     };
-    let _ = &mut opt;
 
     let tree = usvg::Tree::from_str(&svg, &opt)
         .map_err(|e| CiteTrackError::Render(format!("Tray badge SVG parse error: {e}")))?;

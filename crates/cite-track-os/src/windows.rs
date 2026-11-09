@@ -127,7 +127,12 @@ pub mod imp {
                 return Err(format!("RegCreateKeyW failed: {status}"));
             }
             let res = if enable {
-                let quoted = wide_null(&format!("\"{exe_path}\" --background"));
+                // Sanitize: embedded double quotes would terminate the quoted
+                // path early and let the rest of the string be interpreted as
+                // extra command-line arguments. Windows paths cannot contain
+                // them anyway, so strip defensively.
+                let safe = exe_path.replace('"', "");
+                let quoted = wide_null(&format!("\"{safe}\" --background"));
                 let st = RegSetValueExW(
                     hkey,
                     value_name.as_ptr(),

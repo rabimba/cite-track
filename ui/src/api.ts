@@ -194,14 +194,19 @@ export async function downloadShareCardPng(
     const a = document.createElement('a');
     a.href = url;
     a.download = filename;
+    document.body.appendChild(a);
     a.click();
-    URL.revokeObjectURL(url);
+    a.remove();
+    // Revoke after the download has started; immediate revoke can cancel it.
+    setTimeout(() => URL.revokeObjectURL(url), 30_000);
     return;
   }
   const a = document.createElement('a');
   a.href = shareCardPngUrl(profileId, theme);
   a.download = filename;
+  document.body.appendChild(a);
   a.click();
+  a.remove();
 }
 
 export async function fetchAdaptiveCard(

@@ -13,6 +13,13 @@ export const DesktopWidgetSurface: React.FC<{
 
   const cycleLens = () => setLens(((lens + 1) % 4) as MetricLens);
 
+  const handleCycleKey = (e: React.KeyboardEvent) => {
+    if (e.key === 'Enter' || e.key === ' ') {
+      e.preventDefault();
+      cycleLens();
+    }
+  };
+
   const yearlyMap: Record<string, number> = {};
   for (const b of snapshot.yearly_counts ?? []) {
     yearlyMap[b.year] = b.count;
@@ -26,9 +33,19 @@ export const DesktopWidgetSurface: React.FC<{
       {([0, 1, 2, 3] as MetricLens[]).map((idx) => (
         <span
           key={idx}
+          role="button"
+          tabIndex={0}
+          aria-label={`Switch metric view ${idx + 1} of 4`}
           onClick={(e) => {
             e.stopPropagation();
             setLens(idx);
+          }}
+          onKeyDown={(e) => {
+            if (e.key === 'Enter' || e.key === ' ') {
+              e.preventDefault();
+              e.stopPropagation();
+              setLens(idx);
+            }
           }}
           style={{
             width: 6,
@@ -51,7 +68,10 @@ export const DesktopWidgetSurface: React.FC<{
           <div
             className="native-widget-pill tnum"
             data-testid="widget-micro-pill"
+            role="button"
+            tabIndex={0}
             onClick={cycleLens}
+            onKeyDown={handleCycleKey}
             style={{ cursor: 'pointer', userSelect: 'none' }}
             title="Click to switch metric view"
           >
@@ -91,7 +111,10 @@ export const DesktopWidgetSurface: React.FC<{
           <div
             className="native-widget-card"
             data-testid="widget-card"
+            role="button"
+            tabIndex={0}
             onClick={cycleLens}
+            onKeyDown={handleCycleKey}
             style={{ cursor: 'pointer', userSelect: 'none' }}
             title="Click widget to switch metrics (1–4)"
           >

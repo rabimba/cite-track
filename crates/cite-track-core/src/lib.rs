@@ -178,12 +178,7 @@ impl CiteTrackService {
 
         if let Some(tex_path) = &settings.latex_metrics_path {
             if !tex_path.trim().is_empty() {
-                if let Some(primary) = self
-                    .db
-                    .list_profiles()?
-                    .into_iter()
-                    .find(|p| p.is_primary)
-                {
+                if let Some(primary) = self.db.list_profiles()?.into_iter().find(|p| p.is_primary) {
                     if let Ok(macros) = generate_latex_cv_macros(&self.db, &primary.id) {
                         if let Some(parent) = Path::new(tex_path).parent() {
                             let _ = std::fs::create_dir_all(parent);
@@ -265,12 +260,18 @@ impl CiteTrackService {
         };
 
         let latest_snapshot = self.db.latest_snapshot(&active.id)?;
-        let delta_7d = self.db.compute_profile_delta_days(&active.id, 7, ref_date)?;
+        let delta_7d = self
+            .db
+            .compute_profile_delta_days(&active.id, 7, ref_date)?;
         let delta_30d = self
             .db
             .compute_profile_delta_days(&active.id, 30, ref_date)?;
         let all_papers = self.db.list_papers(&active.id)?;
-        let starred_papers: Vec<_> = all_papers.iter().filter(|p| p.is_starred).cloned().collect();
+        let starred_papers: Vec<_> = all_papers
+            .iter()
+            .filter(|p| p.is_starred)
+            .cloned()
+            .collect();
         let mut recently_cited_papers: Vec<_> = all_papers
             .iter()
             .filter(|p| p.recent_delta > 0)
@@ -315,11 +316,7 @@ impl CiteTrackService {
         self.db.get_time_machine_state(snapshot_id)
     }
 
-    pub fn render_share_card_svg(
-        &self,
-        profile_id: &str,
-        theme: ShareCardTheme,
-    ) -> Result<String> {
+    pub fn render_share_card_svg(&self, profile_id: &str, theme: ShareCardTheme) -> Result<String> {
         let profile = self
             .db
             .get_profile(profile_id)?
@@ -391,8 +388,559 @@ pub fn endpoints_from_env() -> ProviderEndpoints {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::db::normalize_paper_title;
+    use crate::models::{CitingWork, Paper, Snapshot};
+    use crate::providers::scholar::parse_scholar_profile_html;
     use wiremock::matchers::{method, path, query_param};
     use wiremock::{Mock, MockServer, ResponseTemplate};
+
+    fn stub_profile(id: &str) -> Profile {
+        Profile {
+            id: id.to_string(),
+            display_name: format!("Scholar {id}"),
+            affiliation: String::new(),
+            avatar_url: None,
+            scholar_url: format!("https://scholar.google.com/citations?user={id}&hl=en"),
+            openalex_author_id: None,
+            s2_author_id: None,
+            orcid: None,
+            is_primary: false,
+            created_at: "2026-01-01T00:00:00+00:00".to_string(),
+            last_synced_at: None,
+        }
+    }
+
+    fn stub_paper(id: &str, profile_id: &str, title: &str, citations: i64) -> Paper {
+        Paper {
+            id: id.to_string(),
+            profile_id: profile_id.to_string(),
+            title: title.to_string(),
+            normalized_title: normalize_paper_title(title),
+            authors_text: "A Author, B Author".to_string(),
+            venue: "Journal of Testing".to_string(),
+            pub_year: Some(2024),
+            citation_count: citations,
+            recent_delta: 0,
+            is_starred: false,
+            doi: None,
+            openalex_work_id: None,
+            s2_paper_id: None,
+            topics: Vec::new(),
+            independent_citations: 0,
+            self_citations: 0,
+            influential_citations: 0,
+        }
+    }
+
+    fn stub_snapshot(profile_id: &str, date: &str, total: i64, yearly: &[(&str, i64)]) -> Snapshot {
+        Snapshot {
+            id: 0,
+            profile_id: profile_id.to_string(),
+            captured_date: date.to_string(),
+            captured_at: format!("{date}T12:00:00+00:00"),
+            is_year_snapshot: false,
+            total_citations: total,
+            total_citations_5y: total,
+            h_index: 1,
+            h_index_5y: 1,
+            i10_index: 0,
+            i10_index_5y: 0,
+            yearly_counts: yearly.iter().map(|(y, c)| (y.to_string(), *c)).collect(),
+        }
+    }
+
+    fn stub_citing_work(id: &str, cited_paper_id: &str, is_self: bool) -> CitingWork {
+        CitingWork {
+            id: id.to_string(),
+            cited_paper_id: cited_paper_id.to_string(),
+            cited_paper_title: None,
+            title: format!("Citing work {id}"),
+            authors: vec!["C Citer".to_string()],
+            venue: "Some Venue".to_string(),
+            pub_year: Some(2025),
+            doi_or_url: None,
+            intents: Vec::new(),
+            is_influential: false,
+            is_self_citation: is_self,
+            institutions: Vec::new(),
+            discovered_at: "2026-11-01T00:00:00+00:00".to_string(),
+        }
+    }
+
+    const MINI_SCHOLAR_HTML: &str = r#"
+    <html><body>
+      <div id="gsc_prf_in">Dr. Mini Scholar</div>
+      <table id="gsc_a_b">
+        <tr class="gsc_a_tr">
+          <td class="gsc_a_t">
+            <a class="gsc_a_at" href="/citations?citation_for_view=MINI:P1">A Study Of Benchmark Measurement Systems</a>
+            <div class="gs_gray">M Scholar</div>
+            <div class="gs_gray">JEST</div>
+          </td>
+          <td class="gsc_a_c"><a class="gsc_a_ac">CITES</a></td>
+          <td class="gsc_a_y"><span class="gsc_a_h">2024</span></td>
+        </tr>
+      </table>
+    </body></html>
+    "#;
+
+    fn mini_scholar_html(cites: &str) -> String {
+        MINI_SCHOLAR_HTML.replace("CITES", cites)
+    }
+
+    #[test]
+    fn unicode_titles_survive_normalization_and_group_dedup() {
+        let t1 = "量子コンピューティングによる暗号解析";
+        let t2 = "深層学習を用いた自然言語処理の研究";
+        let n1 = normalize_paper_title(t1);
+        let n2 = normalize_paper_title(t2);
+        assert!(!n1.is_empty(), "CJK titles must not normalize to empty");
+        assert!(n1.contains('量'));
+        assert_ne!(n1, n2);
+        assert_eq!(
+            normalize_paper_title("Machine Learning"),
+            "machine learning"
+        );
+
+        let db = Database::open_in_memory().unwrap();
+        db.upsert_profile(&stub_profile("u1")).unwrap();
+        db.upsert_profile(&stub_profile("u2")).unwrap();
+        let p1 = stub_paper("u1:p1", "u1", t1, 10);
+        let p2 = stub_paper("u2:p1", "u2", t2, 5);
+        db.record_snapshot_and_papers(&stub_snapshot("u1", "2026-11-01", 10, &[]), &[p1])
+            .unwrap();
+        db.record_snapshot_and_papers(&stub_snapshot("u2", "2026-11-01", 5, &[]), &[p2])
+            .unwrap();
+        db.upsert_group(&ProfileGroup {
+            id: "g1".to_string(),
+            name: "CJK Lab".to_string(),
+            deduplicate_shared_papers: true,
+            member_profile_ids: vec!["u1".to_string(), "u2".to_string()],
+            created_at: "2026-01-01T00:00:00+00:00".to_string(),
+        })
+        .unwrap();
+
+        let summaries = db
+            .list_group_summaries(NaiveDate::from_ymd_opt(2026, 11, 1).unwrap())
+            .unwrap();
+        assert_eq!(summaries.len(), 1);
+        assert_eq!(
+            summaries[0].unique_papers_count, 2,
+            "distinct CJK titles must not collapse in group dedup"
+        );
+        assert_eq!(summaries[0].total_citations, 15);
+    }
+
+    #[test]
+    fn scholar_parse_yields_raw_counts_and_reupsert_preserves_enrichment() {
+        // Scholar parse must emit raw counts (0) so DB enrichment survives re-sync.
+        let (_, _, papers) = parse_scholar_profile_html(
+            "ADA01",
+            "https://scholar.google.com/citations?user=ADA01",
+            DAY1_HTML,
+            "2026-11-01",
+            "2026-11-01T00:00:00+00:00",
+        )
+        .unwrap();
+        assert!(!papers.is_empty());
+        assert!(
+            papers
+                .iter()
+                .all(|p| p.independent_citations == 0 && p.self_citations == 0),
+            "scholar parse must leave independent/self citations at raw 0"
+        );
+
+        let db = Database::open_in_memory().unwrap();
+        db.upsert_profile(&stub_profile("u1")).unwrap();
+        let p = stub_paper("u1:p1", "u1", "Enrichment Survivor Paper", 60);
+        db.record_snapshot_and_papers(&stub_snapshot("u1", "2026-11-01", 60, &[]), &[p.clone()])
+            .unwrap();
+        db.update_paper_enrichment("u1:p1", None, None, None, &[], 50, 10, 3)
+            .unwrap();
+
+        // Next sync upserts the same paper with raw (zero) independent/self counts.
+        let mut p2 = p.clone();
+        p2.citation_count = 65;
+        p2.independent_citations = 0;
+        p2.self_citations = 0;
+        db.record_snapshot_and_papers(&stub_snapshot("u1", "2026-11-08", 65, &[]), &[p2])
+            .unwrap();
+
+        let stored = db.list_papers("u1").unwrap();
+        assert_eq!(stored[0].citation_count, 65);
+        assert_eq!(
+            stored[0].independent_citations, 50,
+            "enriched independent count must survive re-upsert"
+        );
+        assert_eq!(stored[0].self_citations, 10);
+    }
+
+    #[test]
+    fn new_papers_count_as_growth_in_paper_deltas() {
+        let db = Database::open_in_memory().unwrap();
+        db.upsert_profile(&stub_profile("u1")).unwrap();
+        let a = stub_paper("u1:a", "u1", "Existing Older Paper Title", 40);
+        db.record_snapshot_and_papers(&stub_snapshot("u1", "2026-10-01", 40, &[]), &[a.clone()])
+            .unwrap();
+        let b = stub_paper("u1:b", "u1", "Brand New Paper Title Here", 12);
+        db.record_snapshot_and_papers(&stub_snapshot("u1", "2026-11-08", 52, &[]), &[a, b])
+            .unwrap();
+
+        let deltas = db
+            .compute_paper_deltas_since("u1", 30, NaiveDate::from_ymd_opt(2026, 11, 8).unwrap())
+            .unwrap();
+        assert_eq!(deltas.get("u1:a"), Some(&0));
+        assert_eq!(
+            deltas.get("u1:b"),
+            Some(&12),
+            "a new paper's citations count as 30d growth"
+        );
+    }
+
+    #[test]
+    fn db_size_bytes_includes_wal_sidecar_files() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("size.db");
+        let db = Database::open(&path).unwrap();
+        db.upsert_profile(&stub_profile("u1")).unwrap();
+
+        let main = std::fs::metadata(&path).unwrap().len();
+        let wal = std::fs::metadata(dir.path().join("size.db-wal"))
+            .map(|m| m.len())
+            .unwrap_or(0);
+        assert!(wal > 0, "expected WAL content after writes");
+        assert!(
+            db.db_size_bytes() >= main + wal,
+            "db_size_bytes must count the -wal file (got {}, main {} + wal {})",
+            db.db_size_bytes(),
+            main,
+            wal
+        );
+    }
+
+    #[test]
+    fn schema_user_version_set_and_newer_rejected() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("ver.db");
+
+        let db = Database::open(&path).unwrap();
+        let probe = rusqlite::Connection::open(&path).unwrap();
+        let v: i64 = probe
+            .query_row("PRAGMA user_version", [], |r| r.get(0))
+            .unwrap();
+        assert_eq!(v, 1, "fresh DB must carry schema user_version 1");
+        drop(probe);
+        drop(db);
+
+        let newer = rusqlite::Connection::open(&path).unwrap();
+        newer.pragma_update(None, "user_version", 999).unwrap();
+        drop(newer);
+        assert!(
+            Database::open(&path).is_err(),
+            "databases with a newer schema version must be rejected"
+        );
+    }
+
+    #[test]
+    fn latex_macros_escape_special_characters() {
+        let db = Database::open_in_memory().unwrap();
+        let mut prof = stub_profile("u1");
+        prof.display_name = "Ada {Lovelace} 100% & Co\nLLC".to_string();
+        db.upsert_profile(&prof).unwrap();
+        let p = stub_paper("u1:p1", "u1", "Escaping Latex Macros Safely", 10);
+        db.record_snapshot_and_papers(
+            &stub_snapshot("u1", "2026-11-08", 10, &[("2026", 10)]),
+            &[p],
+        )
+        .unwrap();
+
+        let tex = generate_latex_cv_macros(&db, "u1").unwrap();
+        assert!(
+            tex.contains("Ada \\{Lovelace\\}"),
+            "braces must be escaped:\n{tex}"
+        );
+        assert!(tex.contains("100\\%"));
+        assert!(tex.contains("\\&"));
+        assert!(
+            tex.contains("Co LLC"),
+            "newlines must be flattened to spaces"
+        );
+        assert!(!tex.contains("Ada {Lovelace}"));
+    }
+
+    #[test]
+    fn corrupt_settings_json_returns_defaults() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("settings.db");
+        {
+            let db = Database::open(&path).unwrap();
+            drop(db);
+        }
+        let raw = rusqlite::Connection::open(&path).unwrap();
+        raw.execute(
+            "INSERT INTO app_settings (key, value_json) VALUES ('core_settings', '{definitely not json')",
+            [],
+        )
+        .unwrap();
+        drop(raw);
+        let db = Database::open(&path).unwrap();
+        assert_eq!(db.get_settings().unwrap(), AppSettings::default());
+    }
+
+    #[test]
+    fn group_widget_reports_real_7d_delta_and_current_year_totals() {
+        let svc = CiteTrackService::in_memory(ProviderEndpoints::default()).unwrap();
+        let db = svc.db();
+        for (pid, oct, nov1, latest) in [("m1", 5i64, 10i64, 15i64), ("m2", 8, 20, 22)] {
+            db.upsert_profile(&stub_profile(pid)).unwrap();
+            db.record_snapshot_and_papers(&stub_snapshot(pid, "2026-10-01", oct, &[]), &[])
+                .unwrap();
+            db.record_snapshot_and_papers(&stub_snapshot(pid, "2026-11-01", nov1, &[]), &[])
+                .unwrap();
+            db.record_snapshot_and_papers(
+                &stub_snapshot(pid, "2026-11-08", latest, &[("2026", latest)]),
+                &[],
+            )
+            .unwrap();
+        }
+        svc.create_or_update_group(
+            Some("g1"),
+            "Lab Group",
+            vec!["m1".to_string(), "m2".to_string()],
+            true,
+        )
+        .unwrap();
+        svc.update_settings(&AppSettings {
+            active_target_id: Some("group:g1".to_string()),
+            ..AppSettings::default()
+        })
+        .unwrap();
+
+        let ws = svc
+            .get_widget_snapshot(Some(NaiveDate::from_ymd_opt(2026, 11, 8).unwrap()))
+            .unwrap();
+        assert_eq!(ws.target_id, "group:g1");
+        assert_eq!(
+            ws.delta_7d, 7,
+            "group 7d delta must be a real 7-day sum (5+2)"
+        );
+        assert_eq!(ws.delta_30d, 24);
+        assert_eq!(
+            ws.current_year_citations, 37,
+            "current-year citations must be summed yearly counts (15+22)"
+        );
+        assert_eq!(ws.current_year_label, "2026");
+    }
+
+    #[tokio::test]
+    async fn sync_all_continues_after_single_profile_failure() {
+        let mock = MockServer::start().await;
+
+        for user in ["OKAY1", "OKAY2"] {
+            Mock::given(method("GET"))
+                .and(path("/citations"))
+                .and(query_param("user", user))
+                .respond_with(ResponseTemplate::new(200).set_body_string(mini_scholar_html("10")))
+                .mount(&mock)
+                .await;
+        }
+        Mock::given(method("GET"))
+            .and(path("/citations"))
+            .and(query_param("user", "BADP1"))
+            .respond_with(ResponseTemplate::new(500).set_body_string("boom"))
+            .mount(&mock)
+            .await;
+
+        let endpoints = ProviderEndpoints {
+            scholar_base_url: mock.uri(),
+            openalex_base_url: mock.uri(),
+            s2_base_url: mock.uri(),
+            polite_pool_email: None,
+        };
+        let svc = CiteTrackService::in_memory(endpoints).unwrap();
+        svc.add_profiles_input("OKAY1\nBADP1\nOKAY2").unwrap();
+        svc.update_settings(&AppSettings {
+            enable_enrichment: false,
+            ..AppSettings::default()
+        })
+        .unwrap();
+
+        let rep = svc.sync_all(None).await.unwrap();
+        assert_eq!(
+            rep.synced_profiles, 2,
+            "healthy profiles must still sync after a failure"
+        );
+        assert!(
+            rep.warnings.iter().any(|w| w.contains("BADP1")),
+            "failure must be recorded as a warning: {:?}",
+            rep.warnings
+        );
+        assert!(svc.db().latest_snapshot("OKAY1").unwrap().is_some());
+        assert!(svc.db().latest_snapshot("OKAY2").unwrap().is_some());
+        assert!(svc.db().latest_snapshot("BADP1").unwrap().is_none());
+    }
+
+    #[tokio::test]
+    async fn paper_crossing_i10_and_i100_emits_both_events() {
+        let mock = MockServer::start().await;
+        let day1 = Mock::given(method("GET"))
+            .and(path("/citations"))
+            .respond_with(ResponseTemplate::new(200).set_body_string(mini_scholar_html("9")))
+            .mount_as_scoped(&mock)
+            .await;
+
+        let endpoints = ProviderEndpoints {
+            scholar_base_url: mock.uri(),
+            openalex_base_url: mock.uri(),
+            s2_base_url: mock.uri(),
+            polite_pool_email: None,
+        };
+        let svc = CiteTrackService::in_memory(endpoints).unwrap();
+        svc.add_profiles_input("EVT1").unwrap();
+        svc.update_settings(&AppSettings {
+            enable_enrichment: false,
+            ..AppSettings::default()
+        })
+        .unwrap();
+        svc.sync_all(Some("2026-11-01")).await.unwrap();
+        drop(day1);
+
+        let _day2 = Mock::given(method("GET"))
+            .and(path("/citations"))
+            .respond_with(ResponseTemplate::new(200).set_body_string(mini_scholar_html("105")))
+            .mount_as_scoped(&mock)
+            .await;
+        let rep = svc.sync_all(Some("2026-11-08")).await.unwrap();
+
+        let kinds: Vec<&str> = rep
+            .new_notable_events
+            .iter()
+            .map(|e| e.event_kind.as_str())
+            .collect();
+        assert!(
+            kinds.contains(&"paper_i10"),
+            "i10 crossing must fire: {kinds:?}"
+        );
+        assert!(
+            kinds.contains(&"paper_i100"),
+            "i100 crossing must also fire in the same sync: {kinds:?}"
+        );
+    }
+
+    #[test]
+    fn import_rejects_unsupported_bundle_version() {
+        let svc = CiteTrackService::in_memory(ProviderEndpoints::default()).unwrap();
+        let json = serde_json::json!({
+            "bundle_version": 2,
+            "exported_at": "2026-11-08T00:00:00+00:00",
+            "settings": AppSettings::default(),
+            "profiles": [],
+            "groups": [],
+        })
+        .to_string();
+        assert!(
+            svc.import_json(&json).is_err(),
+            "bundle_version 2 must be rejected"
+        );
+    }
+
+    #[test]
+    fn import_rolls_back_atomically_on_mid_bundle_failure() {
+        let svc = CiteTrackService::in_memory(ProviderEndpoints::default()).unwrap();
+        let db = svc.db();
+        db.upsert_profile(&stub_profile("src1")).unwrap();
+        let p = stub_paper("src1:p1", "src1", "Atomicity Probe Paper Title", 5);
+        db.record_snapshot_and_papers(&stub_snapshot("src1", "2026-11-01", 5, &[]), &[p])
+            .unwrap();
+
+        let exported = export_json_string(db).unwrap();
+        let mut bundle: serde_json::Value = serde_json::from_str(&exported).unwrap();
+        let profiles = bundle["profiles"].as_array_mut().unwrap();
+        let mut ghost = profiles[0].clone();
+        ghost["profile"]["id"] = serde_json::json!("ghost");
+        ghost["papers"] = serde_json::json!([]);
+        ghost["snapshots"] = serde_json::json!([]);
+        ghost["citing_works"] = serde_json::json!([{
+            "id": "cw:bad",
+            "cited_paper_id": "no-such-paper",
+            "cited_paper_title": null,
+            "title": "FK Violation Work",
+            "authors": [],
+            "venue": "",
+            "pub_year": 2025,
+            "doi_or_url": null,
+            "intents": [],
+            "is_influential": false,
+            "is_self_citation": false,
+            "institutions": [],
+            "discovered_at": "2026-11-08T00:00:00+00:00"
+        }]);
+        profiles.push(ghost);
+
+        let result = svc.import_json(&serde_json::to_string(&bundle).unwrap());
+        assert!(
+            result.is_err(),
+            "FK-violating citing work must fail the import"
+        );
+        assert!(
+            !svc.db()
+                .list_profiles()
+                .unwrap()
+                .iter()
+                .any(|p| p.id == "ghost"),
+            "import must be atomic: no partial data may survive a failed import"
+        );
+    }
+
+    #[test]
+    fn import_accepts_legacy_bundles_without_paper_history() {
+        let svc = CiteTrackService::in_memory(ProviderEndpoints::default()).unwrap();
+        let db = svc.db();
+        db.upsert_profile(&stub_profile("src1")).unwrap();
+        let p = stub_paper("src1:p1", "src1", "Legacy Bundle Compat Paper", 7);
+        db.record_snapshot_and_papers(&stub_snapshot("src1", "2026-11-01", 7, &[]), &[p])
+            .unwrap();
+
+        let exported = export_json_string(db).unwrap();
+        let mut bundle: serde_json::Value = serde_json::from_str(&exported).unwrap();
+        for rec in bundle["profiles"].as_array_mut().unwrap() {
+            rec.as_object_mut().unwrap().remove("paper_history");
+        }
+        let legacy = serde_json::to_string(&bundle).unwrap();
+
+        let target = CiteTrackService::in_memory(ProviderEndpoints::default()).unwrap();
+        let summary = target.import_json(&legacy).unwrap();
+        assert_eq!(summary.profiles_merged, 1);
+        assert_eq!(
+            target
+                .db()
+                .latest_snapshot("src1")
+                .unwrap()
+                .unwrap()
+                .total_citations,
+            7
+        );
+    }
+
+    #[test]
+    fn count_self_citations_counts_only_matching_paper() {
+        let db = Database::open_in_memory().unwrap();
+        db.upsert_profile(&stub_profile("u1")).unwrap();
+        let p1 = stub_paper("u1:p1", "u1", "Self Citation Counting Paper", 30);
+        let p2 = stub_paper("u1:p2", "u1", "Other Paper For Contrast Title", 20);
+        db.record_snapshot_and_papers(&stub_snapshot("u1", "2026-11-01", 50, &[]), &[p1, p2])
+            .unwrap();
+        db.upsert_citing_work(&stub_citing_work("cw:1", "u1:p1", true))
+            .unwrap();
+        db.upsert_citing_work(&stub_citing_work("cw:2", "u1:p1", false))
+            .unwrap();
+        db.upsert_citing_work(&stub_citing_work("cw:3", "u1:p2", true))
+            .unwrap();
+
+        assert_eq!(db.count_self_citations("u1:p1").unwrap(), 1);
+        assert_eq!(db.count_self_citations("u1:p2").unwrap(), 1);
+        assert_eq!(db.count_self_citations("u1:missing").unwrap(), 0);
+    }
 
     const DAY1_HTML: &str = r#"
     <html><body>
@@ -669,7 +1217,9 @@ mod tests {
         assert!(kinds.contains(&"paper_i10")); // P3 9 -> 11!
 
         let ref_day2 = NaiveDate::from_ymd_opt(2026, 11, 6).unwrap();
-        let state2 = svc.get_dashboard_state(Some("ADA01"), Some(ref_day2)).unwrap();
+        let state2 = svc
+            .get_dashboard_state(Some("ADA01"), Some(ref_day2))
+            .unwrap();
         assert_eq!(state2.delta_30d, 7);
         assert_eq!(state2.menu_bar_label, "105 +7");
 
@@ -697,7 +1247,11 @@ mod tests {
         assert_eq!(rep_captcha.synced_profiles, 0);
         assert_eq!(rep_captcha.warnings.len(), 1);
         assert_eq!(
-            svc.db.latest_snapshot("ADA01").unwrap().unwrap().total_citations,
+            svc.db
+                .latest_snapshot("ADA01")
+                .unwrap()
+                .unwrap()
+                .total_citations,
             105
         );
 
@@ -731,11 +1285,37 @@ mod tests {
         let restored_state = svc_restored
             .get_dashboard_state(Some("ADA01"), Some(ref_day2))
             .unwrap();
-        assert_eq!(
-            restored_state.latest_snapshot.unwrap().total_citations,
-            105
-        );
+        assert_eq!(restored_state.latest_snapshot.unwrap().total_citations, 105);
         assert_eq!(restored_state.starred_papers.len(), 1);
+
+        // Historical per-paper counts must survive round-trip: day-1 snapshot (2026-10-15)
+        // recorded P1=60, P3=9; after import the day-1 snapshot must still show those
+        // counts rather than today's day-2 numbers.
+        let restored_db = svc_restored.db();
+        let day1_snaps: Vec<_> = restored_db
+            .list_snapshots("ADA01")
+            .unwrap()
+            .into_iter()
+            .filter(|s| s.captured_date == "2026-10-15" && !s.is_year_snapshot)
+            .collect();
+        assert_eq!(day1_snaps.len(), 1);
+        let day1_state = restored_db
+            .get_time_machine_state(day1_snaps[0].id)
+            .unwrap();
+        let day1_papers = day1_state.unwrap().papers_at_date;
+        let p1_day1 = day1_papers
+            .iter()
+            .find(|(pid, ..)| pid == "ADA01:P1")
+            .expect("P1 present in day-1 history");
+        assert_eq!(
+            p1_day1.2, 60,
+            "historical per-paper count must survive round-trip (was being clobbered with day-2 65)"
+        );
+        let p3_day1 = day1_papers
+            .iter()
+            .find(|(pid, ..)| pid == "ADA01:P3")
+            .expect("P3 present in day-1 history");
+        assert_eq!(p3_day1.2, 9, "P3 day-1 count must be 9, not day-2 11");
     }
 
     #[test]

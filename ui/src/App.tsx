@@ -57,10 +57,31 @@ export const App: React.FC = () => {
     reload();
   }, [reload]);
 
+  // Desktop widget: poll for snapshot updates so it stays fresh while open.
+  useEffect(() => {
+    if (surface !== 'widget') return;
+    const interval = window.setInterval(() => {
+      reload();
+    }, 15_000);
+    return () => window.clearInterval(interval);
+  }, [surface, reload]);
+
   if (error) {
     return (
       <div className="app-root" style={{ padding: 24 }}>
-        <div className="card">Backend connection error: {error}</div>
+        <div className="card">
+          Backend connection error: {error}
+          <div style={{ marginTop: 12 }}>
+            <button
+              className="btn btn-primary"
+              type="button"
+              onClick={() => reload()}
+              data-testid="retry-connection-btn"
+            >
+              ↻ Retry
+            </button>
+          </div>
+        </div>
       </div>
     );
   }
@@ -69,7 +90,10 @@ export const App: React.FC = () => {
     if (!widgetSnap) return <div className="app-root" />;
     return (
       <div className="app-root" style={{ background: 'transparent' }}>
-        <DesktopWidgetSurface snapshot={widgetSnap} />
+        <DesktopWidgetSurface
+          snapshot={widgetSnap}
+          initialPreset={dashboard?.settings.widget_preset}
+        />
       </div>
     );
   }

@@ -1,4 +1,7 @@
 import Foundation
+#if canImport(Darwin)
+import Darwin
+#endif
 
 public struct WidgetPaperItem: Codable, Identifiable, Equatable, Sendable {
     public let id: String
@@ -82,18 +85,31 @@ public struct WidgetSnapshot: Codable, Equatable, Sendable {
 
     public static func loadShared() -> WidgetSnapshot {
         let fm = FileManager.default
-        if let groupURL = fm.containerURL(forSecurityApplicationGroupIdentifier: "group.org.citetrack.shared") {
-            let snapURL = groupURL.appendingPathComponent("widget_snapshot.json")
-            if let data = try? Data(contentsOf: snapURL),
-               let decoded = try? JSONDecoder().decode(WidgetSnapshot.self, from: data) {
-                return decoded
-            }
+        var candidateURLs: [URL] = []
+
+        #if canImport(Darwin)
+        if let pw = getpwuid(getuid()), let homePtr = pw.pointee.pw_dir {
+            let realHome = URL(fileURLWithPath: String(cString: homePtr), isDirectory: true)
+            candidateURLs.append(
+                realHome
+                    .appendingPathComponent("Library", isDirectory: true)
+                    .appendingPathComponent("Application Support", isDirectory: true)
+                    .appendingPathComponent("CiteTrack", isDirectory: true)
+                    .appendingPathComponent("widget_snapshot.json")
+            )
         }
+        #endif
+
         if let appSupport = fm.urls(for: .applicationSupportDirectory, in: .userDomainMask).first {
-            let fallbackURL = appSupport
-                .appendingPathComponent("CiteTrack")
-                .appendingPathComponent("widget_snapshot.json")
-            if let data = try? Data(contentsOf: fallbackURL),
+            candidateURLs.append(
+                appSupport
+                    .appendingPathComponent("CiteTrack", isDirectory: true)
+                    .appendingPathComponent("widget_snapshot.json")
+            )
+        }
+
+        for url in candidateURLs {
+            if let data = try? Data(contentsOf: url),
                let decoded = try? JSONDecoder().decode(WidgetSnapshot.self, from: data) {
                 return decoded
             }

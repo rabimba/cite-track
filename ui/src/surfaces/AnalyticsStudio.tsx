@@ -1,4 +1,4 @@
-import React, { useEffect, useState } from 'react';
+import React, { useEffect, useRef, useState } from 'react';
 import {
   addProfiles,
   deleteProfile,
@@ -9,6 +9,7 @@ import {
   fetchShareCardSvg,
   fetchTenureMarkdown,
   importJsonBundle,
+  openExternalUrl,
   openPopoverWindow,
   openWidgetWindow,
   saveSettings,
@@ -24,9 +25,11 @@ import {
   YearlyHistogramSvg,
 } from '../components/Charts';
 import type {
+  AppSettings,
   DashboardState,
   MenuBarFormat,
   OsStyle,
+  Paper,
   ShareCardTheme,
   ThemeMode,
   TimeMachineState,
@@ -58,14 +61,20 @@ export const AnalyticsStudio: React.FC<{
   // Time machine state
   const [tmIndex, setTmIndex] = useState<number | null>(null);
   const [tmState, setTmState] = useState<TimeMachineState | null>(null);
+  // Monotonic request-id guard: only the latest scrub request may set tm state.
+  const tmReqId = useRef(0);
 
   // Share Card, Adaptive Card & Academic Export previews
   const [cardTheme, setCardTheme] = useState<ShareCardTheme>('night');
-  const [cardSvg, setCardSvg] = useState<string>('');
+  const [cardSvgUrl, setCardSvgUrl] = useState<string>('');
   const [adaptiveSize, setAdaptiveSize] = useState<'small' | 'medium' | 'large'>('medium');
   const [adaptiveJson, setAdaptiveJson] = useState<Record<string, unknown> | null>(null);
   const [latexPreview, setLatexPreview] = useState<string>('');
   const [tenurePreview, setTenurePreview] = useState<string>('');
+
+  // Inline action feedback (matches existing lightweight UI patterns)
+  const [actionError, setActionError] = useState<string | null>(null);
+  const [aboutOpen, setAboutOpen] = useState(false);
 
   const activeProfile = dashboard.active_profile;
   const analytics = dashboard.analytics;
@@ -73,28 +82,68 @@ export const AnalyticsStudio: React.FC<{
 
   useEffect(() => {
     if (tab === 'cards' && activeProfile) {
+      // Defense-in-depth: render server SVG via blob URL in an <img> instead of
+      // injecting it as raw HTML (no script execution context in the document).
+      let cancelled = false;
+      let objectUrl: string | null = null;
       fetchShareCardSvg(activeProfile.id, cardTheme)
-        .then(setCardSvg)
-        .catch(() => setCardSvg(''));
+        .then((svg) => {
+          if (cancelled) return;
+          const blob = new Blob([svg], { type: 'image/svg+xml' });
+          objectUrl = URL.createObjectURL(blob);
+          setCardSvgUrl(objectUrl);
+        })
+        .catch(() => {
+          if (!cancelled) setCardSvgUrl('');
+        });
       fetchAdaptiveCard(adaptiveSize)
-        .then(setAdaptiveJson)
-        .catch(() => setAdaptiveJson(null));
+        .then((json) => {
+          if (!cancelled) setAdaptiveJson(json);
+        })
+        .catch(() => {
+          if (!cancelled) setAdaptiveJson(null);
+        });
       fetchLatexMacros(activeProfile.id)
-        .then(setLatexPreview)
-        .catch(() => setLatexPreview(''));
+        .then((tex) => {
+          if (!cancelled) setLatexPreview(tex);
+        })
+        .catch(() => {
+          if (!cancelled) setLatexPreview('');
+        });
       fetchTenureMarkdown(activeProfile.id)
-        .then(setTenurePreview)
-        .catch(() => setTenurePreview(''));
+        .then((md) => {
+          if (!cancelled) setTenurePreview(md);
+        })
+        .catch(() => {
+          if (!cancelled) setTenurePreview('');
+        });
+      return () => {
+        cancelled = true;
+        if (objectUrl) URL.revokeObjectURL(objectUrl);
+      };
     }
   }, [tab, activeProfile?.id, cardTheme, adaptiveSize]);
+
+  // Revoke the object URL whenever it is replaced or the component unmounts.
+  useEffect(
+    () => () => {
+      if (cardSvgUrl) URL.revokeObjectURL(cardSvgUrl);
+    },
+    [cardSvgUrl],
+  );
 
   const handleSync = async () => {
     setSyncing(true);
     try {
-      await syncNow(activeProfile?.id);
+      const rep = await syncNow(activeProfile?.id);
       setTmIndex(null);
       setTmState(null);
       await onRefresh(activeProfile?.id);
+      setActionError(
+        rep.warnings.length > 0 ? rep.warnings.join(' · ') : null,
+      );
+    } catch (err) {
+      setActionError(`Sync failed: ${err instanceof Error ? err.message : String(err)}`);
     } finally {
       setSyncing(false);
     }
@@ -108,6 +157,9 @@ export const AnalyticsStudio: React.FC<{
       const added = await addProfiles(batchInput, true);
       setBatchInput('');
       await onRefresh(added[0]?.id);
+      setActionError(null);
+    } catch (err) {
+      setActionError(`Add profiles failed: ${err instanceof Error ? err.message : String(err)}`);
     } finally {
       setAdding(false);
     }
@@ -116,9 +168,46 @@ export const AnalyticsStudio: React.FC<{
   const handleCreateGroup = async (e: React.FormEvent) => {
     e.preventDefault();
     if (!groupName.trim() || groupMembers.length === 0) return;
-    await upsertGroup(groupName, groupMembers, groupDedup);
-    setGroupName('');
-    await onRefresh(activeProfile?.id);
+    try {
+      await upsertGroup(groupName, groupMembers, groupDedup);
+      setGroupName('');
+      await onRefresh(activeProfile?.id);
+      setActionError(null);
+    } catch (err) {
+      setActionError(`Create group failed: ${err instanceof Error ? err.message : String(err)}`);
+    }
+  };
+
+  const handleDeleteProfile = async (profileId: string) => {
+    try {
+      await deleteProfile(profileId);
+      await onRefresh();
+      setActionError(null);
+    } catch (err) {
+      setActionError(`Remove profile failed: ${err instanceof Error ? err.message : String(err)}`);
+    }
+  };
+
+  const handleToggleStar = async (paper: Paper) => {
+    if (!activeProfile) return;
+    try {
+      await setPaperStarred(paper.id, !paper.is_starred);
+      await onRefresh(activeProfile.id);
+      setActionError(null);
+    } catch (err) {
+      setActionError(`Star toggle failed: ${err instanceof Error ? err.message : String(err)}`);
+    }
+  };
+
+  const handleSaveSettings = async (settings: AppSettings) => {
+    if (!activeProfile) return;
+    try {
+      await saveSettings(settings);
+      await onRefresh(activeProfile.id);
+      setActionError(null);
+    } catch (err) {
+      setActionError(`Save settings failed: ${err instanceof Error ? err.message : String(err)}`);
+    }
   };
 
   const osLabel = osStyle === 'macos' ? 'macOS Sequoia' : osStyle === 'windows' ? 'Windows 11 Fluent' : 'Linux Adwaita';
@@ -199,8 +288,44 @@ export const AnalyticsStudio: React.FC<{
         >
           <span>⚙</span> Profiles, Labs & Settings
         </button>
+        <button
+          className={`nav-item ${aboutOpen ? 'active' : ''}`}
+          onClick={() => setAboutOpen(true)}
+          data-testid="open-about-btn"
+        >
+          <span>ⓘ</span> About CiteTrack
+        </button>
 
         <div style={{ flex: 1 }} />
+
+        {/* Author & Contact Attribution */}
+        <div
+          style={{
+            padding: '8px 10px',
+            margin: '0 4px 6px',
+            borderRadius: 8,
+            background: 'var(--bg-subtle, rgba(128,128,140,0.08))',
+            fontSize: 11,
+            lineHeight: 1.45,
+            color: 'var(--fg-secondary)',
+          }}
+          data-testid="sidebar-author-badge"
+        >
+          <div style={{ fontWeight: 650, color: 'var(--fg-primary)' }}>By Rabimba Karanjai</div>
+          <a
+            href="https://rabimba.github.io"
+            target="_blank"
+            rel="noreferrer"
+            onClick={(e) => {
+              e.preventDefault();
+              openExternalUrl('https://rabimba.github.io');
+            }}
+            style={{ color: 'var(--accent)', textDecoration: 'none', fontWeight: 600 }}
+            data-testid="sidebar-author-link"
+          >
+            rabimba.github.io ↗
+          </a>
+        </div>
 
         {/* Theme & Native OS Preview Bar */}
         <div style={{ padding: '10px 8px 4px', borderTop: '1px solid var(--border-card)', display: 'grid', gap: 6 }}>
@@ -268,6 +393,16 @@ export const AnalyticsStudio: React.FC<{
                 </p>
               </div>
               <div style={{ display: 'flex', gap: 8, alignItems: 'center' }}>
+                {actionError && (
+                  <span
+                    role="alert"
+                    style={{ fontSize: 12, color: '#b91c1c', maxWidth: 320, overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap' }}
+                    data-testid="action-error"
+                    title={actionError}
+                  >
+                    {actionError}
+                  </span>
+                )}
                 <button
                   className="btn"
                   type="button"
@@ -364,14 +499,24 @@ export const AnalyticsStudio: React.FC<{
                       min={0}
                       max={dashboard.time_machine_points.length - 1}
                       value={tmIndex ?? dashboard.time_machine_points.length - 1}
-                      onChange={async (e) => {
+                      onChange={(e) => {
                         const idx = Number(e.target.value);
                         setTmIndex(idx);
                         if (idx >= dashboard.time_machine_points.length - 1) {
                           setTmState(null);
                         } else {
                           const pt = dashboard.time_machine_points[idx];
-                          if (pt) setTmState(await scrubTimeMachine(pt.snapshot_id));
+                          if (pt) {
+                            // Monotonic request id: ignore out-of-order scrub responses.
+                            const reqId = ++tmReqId.current;
+                            scrubTimeMachine(pt.snapshot_id)
+                              .then((state) => {
+                                if (reqId === tmReqId.current) setTmState(state);
+                              })
+                              .catch(() => {
+                                if (reqId === tmReqId.current) setTmState(null);
+                              });
+                          }
                         }
                       }}
                       style={{ width: '100%' }}
@@ -426,7 +571,9 @@ export const AnalyticsStudio: React.FC<{
                           <div style={{ fontWeight: 700, fontSize: 14 }}>{gs.group.name}</div>
                           <div className="tnum" style={{ fontSize: 22, fontWeight: 800 }}>
                             {gs.total_citations.toLocaleString()}{' '}
-                            <span className="delta-pill">+{gs.delta_30d} 30d</span>
+                            <span className="delta-pill">
+                              {gs.delta_30d >= 0 ? `+${gs.delta_30d}` : gs.delta_30d} 30d
+                            </span>
                           </div>
                           <div style={{ fontSize: 12, color: 'var(--fg-secondary)' }}>
                             {gs.member_count} scholars · {gs.unique_papers_count} unique papers · combined h{gs.combined_h_index}
@@ -635,10 +782,7 @@ export const AnalyticsStudio: React.FC<{
                       .map((p) => (
                         <div key={p.id} className="list-row">
                           <button
-                            onClick={async () => {
-                              await setPaperStarred(p.id, !p.is_starred);
-                              await onRefresh(activeProfile.id);
-                            }}
+                            onClick={() => handleToggleStar(p)}
                             style={{
                               border: 'none',
                               background: 'transparent',
@@ -722,10 +866,18 @@ export const AnalyticsStudio: React.FC<{
                       borderRadius: 14,
                       overflow: 'hidden',
                       border: '1px solid var(--border-card)',
+                      backgroundImage: 'var(--bg-subtle)',
                     }}
                     data-testid="share-card-svg-preview"
-                    dangerouslySetInnerHTML={{ __html: cardSvg }}
-                  />
+                  >
+                    {cardSvgUrl ? (
+                      <img
+                        src={cardSvgUrl}
+                        alt="Citation share card preview"
+                        style={{ display: 'block', width: '100%', height: 'auto' }}
+                      />
+                    ) : null}
+                  </div>
                 </div>
 
                 <div className="two-col">
@@ -825,10 +977,7 @@ export const AnalyticsStudio: React.FC<{
                             <button
                               className="btn"
                               style={{ fontSize: 11.5, padding: '4px 10px' }}
-                              onClick={async () => {
-                                await deleteProfile(p.id);
-                                await onRefresh();
-                              }}
+                              onClick={() => handleDeleteProfile(p.id)}
                               data-testid={`remove-profile-${p.id}`}
                             >
                               Remove
@@ -895,12 +1044,11 @@ export const AnalyticsStudio: React.FC<{
                         <select
                           className="select"
                           value={dashboard.settings.menu_bar_format}
-                          onChange={async (e) => {
-                            await saveSettings({
+                          onChange={(e) => {
+                            handleSaveSettings({
                               ...dashboard.settings,
                               menu_bar_format: e.target.value as MenuBarFormat,
                             });
-                            await onRefresh(activeProfile.id);
                           }}
                           data-testid="menubar-format-select"
                         >
@@ -917,12 +1065,11 @@ export const AnalyticsStudio: React.FC<{
                         <select
                           className="select"
                           value={dashboard.settings.widget_preset}
-                          onChange={async (e) => {
-                            await saveSettings({
+                          onChange={(e) => {
+                            handleSaveSettings({
                               ...dashboard.settings,
                               widget_preset: e.target.value as WidgetPreset,
                             });
-                            await onRefresh(activeProfile.id);
                           }}
                         >
                           <option value="micro_pill">Micro Pill</option>
@@ -936,12 +1083,11 @@ export const AnalyticsStudio: React.FC<{
                         <select
                           className="select"
                           value={dashboard.settings.refresh_interval_hours}
-                          onChange={async (e) => {
-                            await saveSettings({
+                          onChange={(e) => {
+                            handleSaveSettings({
                               ...dashboard.settings,
                               refresh_interval_hours: Number(e.target.value),
                             });
-                            await onRefresh(activeProfile.id);
                           }}
                           data-testid="refresh-interval-select"
                         >
@@ -955,12 +1101,11 @@ export const AnalyticsStudio: React.FC<{
                         <input
                           type="checkbox"
                           checked={dashboard.settings.launch_at_login}
-                          onChange={async (e) => {
-                            await saveSettings({
+                          onChange={(e) => {
+                            handleSaveSettings({
                               ...dashboard.settings,
                               launch_at_login: e.target.checked,
                             });
-                            await onRefresh(activeProfile.id);
                           }}
                           data-testid="launch-at-login-checkbox"
                         />
@@ -971,12 +1116,11 @@ export const AnalyticsStudio: React.FC<{
                         <input
                           type="checkbox"
                           checked={dashboard.settings.widget_locked_click_through}
-                          onChange={async (e) => {
-                            await saveSettings({
+                          onChange={(e) => {
+                            handleSaveSettings({
                               ...dashboard.settings,
                               widget_locked_click_through: e.target.checked,
                             });
-                            await onRefresh(activeProfile.id);
                           }}
                           data-testid="widget-click-through-checkbox"
                         />
@@ -989,13 +1133,15 @@ export const AnalyticsStudio: React.FC<{
                           className="input"
                           placeholder="researcher@university.edu"
                           defaultValue={dashboard.settings.polite_pool_email ?? ''}
-                          onBlur={async (e) => {
+                          key={activeProfile?.id ?? 'no-profile'}
+                          onBlur={(e) => {
                             const val = e.target.value.trim();
-                            await saveSettings({
+                            // Save only when the value actually changed.
+                            if (val === (dashboard.settings.polite_pool_email ?? '')) return;
+                            handleSaveSettings({
                               ...dashboard.settings,
                               polite_pool_email: val ? val : null,
                             });
-                            await onRefresh(activeProfile.id);
                           }}
                           data-testid="polite-email-input"
                         />
@@ -1014,13 +1160,23 @@ export const AnalyticsStudio: React.FC<{
                       <button
                         className="btn"
                         onClick={async () => {
-                          const data = await exportJsonBundle();
-                          const blob = new Blob([data], { type: 'application/json' });
-                          const url = URL.createObjectURL(blob);
-                          const a = document.createElement('a');
-                          a.href = url;
-                          a.download = 'citetrack-history.json';
-                          a.click();
+                          try {
+                            const data = await exportJsonBundle();
+                            const blob = new Blob([data], { type: 'application/json' });
+                            const url = URL.createObjectURL(blob);
+                            const a = document.createElement('a');
+                            a.href = url;
+                            a.download = 'citetrack-history.json';
+                            document.body.appendChild(a);
+                            a.click();
+                            a.remove();
+                            setTimeout(() => URL.revokeObjectURL(url), 30_000);
+                            setActionError(null);
+                          } catch (err) {
+                            setActionError(
+                              `Export failed: ${err instanceof Error ? err.message : String(err)}`,
+                            );
+                          }
                         }}
                         data-testid="export-json-btn"
                       >
@@ -1035,13 +1191,71 @@ export const AnalyticsStudio: React.FC<{
                           data-testid="import-json-input"
                           onChange={async (e) => {
                             const f = e.target.files?.[0];
+                            // Reset so picking the same file again re-fires change.
+                            e.target.value = '';
                             if (!f) return;
-                            const txt = await f.text();
-                            await importJsonBundle(txt);
-                            await onRefresh();
+                            try {
+                              const txt = await f.text();
+                              await importJsonBundle(txt);
+                              await onRefresh();
+                              setActionError(null);
+                            } catch (err) {
+                              setActionError(
+                                `Import failed: ${err instanceof Error ? err.message : String(err)}`,
+                              );
+                            }
                           }}
                         />
                       </label>
+                    </div>
+                  </div>
+
+                  <div className="card" data-testid="about-author-card">
+                    <h3 className="section-title" style={{ marginBottom: 8 }}>
+                      About CiteTrack &amp; Contact
+                    </h3>
+                    <div style={{ fontSize: 12.5, color: 'var(--fg-secondary)', lineHeight: 1.55, marginBottom: 12 }}>
+                      <div>
+                        <strong>Author:</strong>{' '}
+                        <span style={{ color: 'var(--fg-primary)', fontWeight: 650 }}>Rabimba Karanjai</span>
+                      </div>
+                      <div>
+                        <strong>Website / Contact:</strong>{' '}
+                        <a
+                          href="https://rabimba.github.io"
+                          target="_blank"
+                          rel="noreferrer"
+                          onClick={(e) => {
+                            e.preventDefault();
+                            openExternalUrl('https://rabimba.github.io');
+                          }}
+                          style={{ color: 'var(--accent)', fontWeight: 650, textDecoration: 'none' }}
+                          data-testid="settings-author-website-link"
+                        >
+                          https://rabimba.github.io ↗
+                        </a>
+                      </div>
+                      <div style={{ marginTop: 6 }}>
+                        CiteTrack v0.1.0 — Privacy-first local Google Scholar, OpenAlex, and Semantic Scholar citation analytics companion.
+                      </div>
+                    </div>
+                    <div style={{ display: 'flex', gap: 8, flexWrap: 'wrap' }}>
+                      <button
+                        type="button"
+                        className="btn btn-primary"
+                        onClick={() => openExternalUrl('https://rabimba.github.io')}
+                        data-testid="about-card-website-btn"
+                      >
+                        🌐 Visit rabimba.github.io ↗
+                      </button>
+                      <button
+                        type="button"
+                        className="btn"
+                        onClick={() => setAboutOpen(true)}
+                        data-testid="about-card-dialog-btn"
+                      >
+                        ⓘ About CiteTrack
+                      </button>
                     </div>
                   </div>
                 </div>
@@ -1050,6 +1264,120 @@ export const AnalyticsStudio: React.FC<{
           </>
         )}
       </main>
+
+      {aboutOpen && (
+        <div
+          role="dialog"
+          aria-modal="true"
+          aria-labelledby="about-citetrack-title"
+          data-testid="about-modal"
+          onClick={() => setAboutOpen(false)}
+          style={{
+            position: 'fixed',
+            inset: 0,
+            zIndex: 9999,
+            background: 'rgba(8, 10, 18, 0.62)',
+            backdropFilter: 'blur(8px)',
+            display: 'flex',
+            alignItems: 'center',
+            justifyContent: 'center',
+            padding: 20,
+          }}
+        >
+          <div
+            className="card"
+            onClick={(e) => e.stopPropagation()}
+            style={{
+              maxWidth: 460,
+              width: '100%',
+              padding: 24,
+              display: 'grid',
+              gap: 14,
+              boxShadow: '0 24px 60px rgba(0, 0, 0, 0.45)',
+            }}
+          >
+            <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'flex-start', gap: 12 }}>
+              <div style={{ display: 'flex', alignItems: 'center', gap: 12 }}>
+                <div className="brand-glyph" style={{ width: 38, height: 38, fontSize: 16 }}>
+                  CT
+                </div>
+                <div>
+                  <h2 id="about-citetrack-title" style={{ margin: 0, fontSize: 18, fontWeight: 750 }}>
+                    CiteTrack
+                  </h2>
+                  <div style={{ fontSize: 12, color: 'var(--fg-muted)' }}>
+                    Version 0.1.0 · Local Citation Analytics Companion
+                  </div>
+                </div>
+              </div>
+              <button
+                type="button"
+                className="btn"
+                onClick={() => setAboutOpen(false)}
+                data-testid="close-about-btn"
+                style={{ padding: '4px 10px' }}
+              >
+                ✕
+              </button>
+            </div>
+
+            <p style={{ margin: 0, fontSize: 13, lineHeight: 1.55, color: 'var(--fg-secondary)' }}>
+              Privacy-first desktop, menu bar, widget, and CLI companion for tracking Google Scholar citations, h-index trajectories, topic momentum, and OpenAlex / Semantic Scholar citation intelligence — stored 100% locally in SQLite.
+            </p>
+
+            <div
+              style={{
+                padding: '12px 14px',
+                borderRadius: 10,
+                background: 'var(--bg-subtle, rgba(128,128,140,0.1))',
+                border: '1px solid var(--border-card)',
+                display: 'grid',
+                gap: 6,
+                fontSize: 13,
+              }}
+            >
+              <div>
+                <span style={{ color: 'var(--fg-muted)' }}>Author: </span>
+                <strong data-testid="about-author-name">Rabimba Karanjai</strong>
+              </div>
+              <div>
+                <span style={{ color: 'var(--fg-muted)' }}>Website &amp; Contact: </span>
+                <a
+                  href="https://rabimba.github.io"
+                  target="_blank"
+                  rel="noreferrer"
+                  data-testid="about-author-website"
+                  onClick={(e) => {
+                    e.preventDefault();
+                    openExternalUrl('https://rabimba.github.io');
+                  }}
+                  style={{ color: 'var(--accent)', fontWeight: 700, textDecoration: 'none' }}
+                >
+                  https://rabimba.github.io ↗
+                </a>
+              </div>
+            </div>
+
+            <div style={{ display: 'flex', justifyContent: 'flex-end', gap: 8 }}>
+              <button
+                type="button"
+                className="btn btn-primary"
+                onClick={() => openExternalUrl('https://rabimba.github.io')}
+                data-testid="about-visit-website-btn"
+              >
+                🌐 Visit rabimba.github.io ↗
+              </button>
+              <button
+                type="button"
+                className="btn"
+                onClick={() => setAboutOpen(false)}
+              >
+                Close
+              </button>
+            </div>
+          </div>
+        </div>
+      )}
     </div>
   );
 };

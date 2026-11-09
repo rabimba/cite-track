@@ -3,15 +3,25 @@ mod studio_server;
 
 use anyhow::Result;
 use cite_track_core::{models::ShareCardTheme, CiteTrackService};
-use clap::{Parser, Subcommand, ValueEnum};
+use clap::{CommandFactory, Parser, Subcommand, ValueEnum};
 use serde_json::json;
 use std::path::PathBuf;
 
 #[derive(Parser)]
 #[command(name = "citetrack", version, about = "CiteTrack CLI, Waybar bridge & E2E harness")]
 struct Cli {
+    /// Hidden no-op/background flag.
+    ///
+    /// Older versions of the app could register the CLI binary for launch-at-login
+    /// with a `--background` argument this CLI never defined, making the login item
+    /// crash at startup. When passed with no subcommand, the CLI boots the local
+    /// Studio server (the closest thing to "running in the background" it can do);
+    /// it is accepted silently after any subcommand too, for compatibility.
+    #[arg(long, hide = true, default_value_t = false)]
+    background: bool,
+
     #[command(subcommand)]
-    command: Commands,
+    command: Option<Commands>,
 }
 
 #[derive(Clone, Copy, ValueEnum)]
@@ -122,6 +132,13 @@ enum Commands {
 
 #[tokio::main]
 async fn main() -> Result<()> {
+    fn serve_studio_default_port() -> u16 {
+        std::env::var("CITETRACK_STUDIO_PORT")
+            .ok()
+            .and_then(|p| p.parse().ok())
+            .unwrap_or(18941)
+    }
+
     tracing_subscriber::fmt()
         .with_env_filter(
             tracing_subscriber::EnvFilter::try_from_default_env()
@@ -132,13 +149,32 @@ async fn main() -> Result<()> {
     let cli = Cli::parse();
 
     match cli.command {
-        Commands::ServeMock { port } => {
+        None => {
+            if cli.background {
+                println!(
+                    "CiteTrack CLI started in background mode; starting local Studio server."
+                );
+                let svc = CiteTrackService::open_default()?;
+                let addr = format!("127.0.0.1:{}", serve_studio_default_port());
+                let listener = tokio::net::TcpListener::bind(&addr).await?;
+                println!("CiteTrack Studio server listening on http://{addr}");
+                axum::serve(
+                    listener,
+                    studio_server::build_studio_api_router(svc, None),
+                )
+                .await?;
+            } else {
+                let mut cmd = Cli::command();
+                cmd.print_help()?;
+            }
+        }
+        Some(Commands::ServeMock { port }) => {
             let addr = format!("127.0.0.1:{port}");
             let listener = tokio::net::TcpListener::bind(&addr).await?;
             println!("Mock Scholar/OpenAlex/S2 server listening on http://{addr}");
             axum::serve(listener, mock_server::build_mock_router()).await?;
         }
-        Commands::ServeStudio { port, ui_dir } => {
+        Some(Commands::ServeStudio { port, ui_dir }) => {
             let svc = CiteTrackService::open_default()?;
             let addr = format!("127.0.0.1:{port}");
             let listener = tokio::net::TcpListener::bind(&addr).await?;
@@ -149,7 +185,7 @@ async fn main() -> Result<()> {
             )
             .await?;
         }
-        Commands::Add { inputs, sync } => {
+        Some(Commands::Add { inputs, sync }) => {
             let svc = CiteTrackService::open_default()?;
             let joined = inputs.join("\n");
             let profiles = svc.add_profiles_input(&joined)?;
@@ -165,18 +201,21 @@ async fn main() -> Result<()> {
                     "Synced {} profile(s), {:+} new citations.",
                     rep.synced_profiles, rep.total_new_citations
                 );
+                for w in &rep.warnings {
+                    eprintln!("warning: {w}");
+                }
             }
         }
-        Commands::Group {
+        Some(Commands::Group {
             name,
             members,
             dedup,
-        } => {
+        }) => {
             let svc = CiteTrackService::open_default()?;
             let grp = svc.create_or_update_group(None, &name, members, dedup)?;
             println!("Saved group '{}' ({}) with {} members", grp.name, grp.id, grp.member_profile_ids.len());
         }
-        Commands::Sync { profile, date } => {
+        Some(Commands::Sync { profile, date }) => {
             let svc = CiteTrackService::open_default()?;
             let rep = if let Some(pid) = profile {
                 svc.sync_profile(&pid, date.as_deref()).await?
@@ -192,8 +231,11 @@ async fn main() -> Result<()> {
                 rep.total_new_citations,
                 rep.new_notable_events.len()
             );
+            for w in &rep.warnings {
+                eprintln!("warning: {w}");
+            }
         }
-        Commands::Status { format } => {
+        Some(Commands::Status { format }) => {
             let svc = CiteTrackService::open_default()?;
             let ws = svc.get_widget_snapshot(None)?;
             match format {
@@ -234,16 +276,16 @@ async fn main() -> Result<()> {
                 }
             }
         }
-        Commands::Analytics { profile } => {
+        Some(Commands::Analytics { profile }) => {
             let svc = CiteTrackService::open_default()?;
             let dash = svc.get_dashboard_state(profile.as_deref(), None)?;
             println!("{}", serde_json::to_string_pretty(&dash.analytics)?);
         }
-        Commands::ShareCard {
+        Some(Commands::ShareCard {
             profile,
             theme,
             out,
-        } => {
+        }) => {
             let svc = CiteTrackService::open_default()?;
             if out.extension().and_then(|s| s.to_str()) == Some("svg") {
                 let svg = svc.render_share_card_svg(&profile, theme.into())?;
@@ -254,12 +296,12 @@ async fn main() -> Result<()> {
             }
             println!("Wrote milestone share card to {}", out.display());
         }
-        Commands::ExportJson { out } => {
+        Some(Commands::ExportJson { out }) => {
             let svc = CiteTrackService::open_default()?;
             std::fs::write(&out, svc.export_json()?)?;
             println!("Exported JSON history to {}", out.display());
         }
-        Commands::ImportJson { input } => {
+        Some(Commands::ImportJson { input }) => {
             let svc = CiteTrackService::open_default()?;
             let raw = std::fs::read_to_string(&input)?;
             let summary = svc.import_json(&raw)?;
@@ -271,11 +313,11 @@ async fn main() -> Result<()> {
                 summary.groups_merged
             );
         }
-        Commands::ExportCv {
+        Some(Commands::ExportCv {
             profile,
             latex,
             markdown,
-        } => {
+        }) => {
             let svc = CiteTrackService::open_default()?;
             if let Some(tex_out) = latex {
                 std::fs::write(&tex_out, svc.export_latex_macros(&profile)?)?;

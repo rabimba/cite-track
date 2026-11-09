@@ -16,6 +16,7 @@ export default class CiteTrackExtension extends Extension {
         this._snapshot = null;
         this._signalSubId = null;
         this._fileMonitor = null;
+        this._monitorDebounceId = null;
 
         this._buildTopBarIndicator();
         this._buildDesktopWallpaperWidget();
@@ -24,6 +25,10 @@ export default class CiteTrackExtension extends Extension {
     }
 
     disable() {
+        if (this._monitorDebounceId) {
+            GLib.source_remove(this._monitorDebounceId);
+            this._monitorDebounceId = null;
+        }
         if (this._signalSubId) {
             Gio.DBus.session.signal_unsubscribe(this._signalSubId);
             this._signalSubId = null;
@@ -40,11 +45,62 @@ export default class CiteTrackExtension extends Extension {
             this._indicator.destroy();
             this._indicator = null;
         }
+        this._syncBtn = null;
     }
 
     _resolveBin(name) {
         return GLib.find_program_in_path(name)
             || GLib.build_filenamev([GLib.get_home_dir(), '.local', 'bin', name]);
+    }
+
+    _binIsExecutable(bin) {
+        try {
+            return GLib.file_test(bin, GLib.FileTest.IS_EXECUTABLE);
+        } catch (_e) {
+            return false;
+        }
+    }
+
+    _notifySpawnFailure(name) {
+        try {
+            const source = Gio.DBus.session;
+            source.call(
+                'org.freedesktop.Notifications',
+                '/org/freedesktop/Notifications',
+                'org.freedesktop.Notifications',
+                'Notify',
+                new GLib.Variant('(susssasa{sv}i)', [
+                    'CiteTrack', 0, 'x-office-document-symbolic',
+                    'CiteTrack CLI missing',
+                    `Could not find the \u201C${name}\u201D executable. Please install it or add it to your PATH.`,
+                    [], {}, -1,
+                ]),
+                null,
+                Gio.DBusCallFlags.NONE,
+                -1,
+                null,
+                null
+            );
+        } catch (_e) {
+            // Notification daemon unavailable; nothing else to do
+        }
+    }
+
+    // Spawn a CLI binary only after verifying it exists and is executable.
+    // Returns true when the spawn was attempted, false when the binary was missing.
+    _spawnCli(name, args) {
+        const bin = this._resolveBin(name);
+        if (!bin || !this._binIsExecutable(bin)) {
+            this._notifySpawnFailure(name);
+            return false;
+        }
+        try {
+            GLib.spawn_command_line_async(`"${bin}" ${args}`);
+            return true;
+        } catch (_e) {
+            this._notifySpawnFailure(name);
+            return false;
+        }
     }
 
     _snapshotPath() {
@@ -121,8 +177,7 @@ export default class CiteTrackExtension extends Extension {
         });
         studioBtn.connect('clicked', () => {
             this._indicator.menu.close();
-            const bin = this._resolveBin('cite-track');
-            GLib.spawn_command_line_async(`"${bin}" --studio`);
+            this._spawnCli('cite-track', '--studio');
         });
 
         headerRow.add_child(authorCol);
@@ -244,7 +299,8 @@ export default class CiteTrackExtension extends Extension {
             this._desktopCard.set_position(monitor.x + monitor.width - 344, monitor.y + 64);
         }
 
-        Main.layoutManager._backgroundGroup.add_child(this._desktopCard);
+        const bgGroup = Main.layoutManager._backgroundGroup ?? Main.uiGroup;
+        bgGroup.add_child(this._desktopCard);
     }
 
     _setupSnapshotWatchers() {
@@ -264,7 +320,23 @@ export default class CiteTrackExtension extends Extension {
         const file = Gio.File.new_for_path(this._snapshotPath());
         try {
             this._fileMonitor = file.monitor_file(Gio.FileMonitorFlags.NONE, null);
-            this._fileMonitor.connect('changed', () => this._refreshFromDiskOrDbus());
+            // Coalesce bursts of change events (editor write + rename + chmod)
+            // into a single refresh ~150ms after the last event.
+            this._fileMonitor.connect('changed', () => {
+                if (this._monitorDebounceId) {
+                    GLib.source_remove(this._monitorDebounceId);
+                    this._monitorDebounceId = null;
+                }
+                this._monitorDebounceId = GLib.timeout_add(
+                    GLib.PRIORITY_DEFAULT,
+                    150,
+                    () => {
+                        this._monitorDebounceId = null;
+                        this._refreshFromDiskOrDbus();
+                        return GLib.SOURCE_REMOVE;
+                    }
+                );
+            });
         } catch (_e) {
             // Ignore transient monitor errors
         }
@@ -304,6 +376,8 @@ export default class CiteTrackExtension extends Extension {
     }
 
     _triggerSync() {
+        // Try the daemon's SyncNow over D-Bus first; only on failure
+        // (no daemon / call error) fall back to spawning the CLI.
         Gio.DBus.session.call(
             'org.citetrack.Daemon',
             '/org/citetrack/Daemon',
@@ -314,20 +388,28 @@ export default class CiteTrackExtension extends Extension {
             Gio.DBusCallFlags.NONE,
             15000,
             null,
-            () => {
-                if (this._syncBtn)
-                    this._syncBtn.label = '↻ Sync';
-                this._refreshFromDiskOrDbus();
+            (conn, res) => {
+                let succeeded = false;
+                try {
+                    conn.call_finish(res);
+                    succeeded = true;
+                } catch (_err) {
+                    succeeded = false;
+                }
+                if (succeeded) {
+                    // Label reset only from actual completion.
+                    if (this._syncBtn)
+                        this._syncBtn.label = '↻ Sync';
+                    this._refreshFromDiskOrDbus();
+                } else {
+                    // Daemon unavailable or errored: fall back to CLI spawn.
+                    this._spawnCli('citetrack', 'sync');
+                    if (this._syncBtn)
+                        this._syncBtn.label = '↻ Sync';
+                    this._refreshFromDiskOrDbus();
+                }
             }
         );
-        const bin = this._resolveBin('citetrack');
-        GLib.spawn_command_line_async(`"${bin}" sync`);
-        GLib.timeout_add_seconds(GLib.PRIORITY_DEFAULT, 3, () => {
-            if (this._syncBtn)
-                this._syncBtn.label = '↻ Sync';
-            this._refreshFromDiskOrDbus();
-            return GLib.SOURCE_REMOVE;
-        });
     }
 
     _applySnapshotJson(jsonStr) {
@@ -433,11 +515,14 @@ export default class CiteTrackExtension extends Extension {
 
     _renderWallpaperLens(snap) {
         const dots = [0, 1, 2, 3].map(i => (i === this._wallpaperLens ? '●' : '○')).join(' ');
+        const indepPct = typeof snap.independent_ratio_pct === 'number'
+            ? snap.independent_ratio_pct.toFixed(0)
+            : '100';
         if (this._wallpaperLens === 0) {
             this._deskAuthor.text = `${snap.display_name || 'CiteTrack'}  ${dots}`;
             this._deskDeltaPill.text = snap.formatted_delta || '+0';
             this._deskHeroCount.text = snap.formatted_total || '0';
-            this._deskMetricsLine.text = `h-index ${snap.h_index}  ·  i10 ${snap.i10_index}  ·  ${snap.independent_ratio_pct}% indep.`;
+            this._deskMetricsLine.text = `h-index ${snap.h_index}  ·  i10 ${snap.i10_index}  ·  ${indepPct}% indep.`;
             this._deskFooterLine.text = snap.notable_headline || snap.h_index_road_line || '';
         } else if (this._wallpaperLens === 1) {
             this._deskAuthor.text = `Impact · All vs 5y  ${dots}`;
@@ -450,11 +535,13 @@ export default class CiteTrackExtension extends Extension {
             this._deskAuthor.text = `${yr} Velocity  ${dots}`;
             this._deskDeltaPill.text = `${snap.formatted_delta || '+0'} 30d`;
             this._deskHeroCount.text = `${snap.current_year_citations ?? 0}`;
-            this._deskMetricsLine.text = `7d: +${snap.delta_7d || 0}  ·  30d: ${snap.formatted_delta || '+0'}  ·  Total: ${snap.formatted_total}`;
+            const d7 = snap.delta_7d || 0;
+            const d7Str = d7 >= 0 ? `+${d7}` : `${d7}`;
+            this._deskMetricsLine.text = `7d: ${d7Str}  ·  30d: ${snap.formatted_delta || '+0'}  ·  Total: ${snap.formatted_total}`;
             this._deskFooterLine.text = snap.rising_topic ? `Topic: ${snap.rising_topic}` : (snap.notable_headline || '');
         } else {
             this._deskAuthor.text = `Top Papers  ${dots}`;
-            this._deskDeltaPill.text = `${snap.independent_ratio_pct}% ind.`;
+            this._deskDeltaPill.text = `${indepPct}% ind.`;
             const top = (snap.highlighted_papers || [])[0];
             this._deskHeroCount.text = top ? `${top.citations}` : (snap.formatted_total || '0');
             this._deskMetricsLine.text = top ? top.title : 'No papers synced yet';

@@ -29,9 +29,11 @@ pub fn detect_host_platform() -> HostPlatform {
 /// and cross-platform `widget_snapshot.json`).
 pub fn sync_all_os_widget_bridges(snapshot: &WidgetSnapshot) -> std::io::Result<()> {
     let data_dir = Database::default_data_dir();
-    let _ = write_adaptive_cards_bundle(snapshot, &data_dir)?;
+    write_adaptive_cards_bundle(snapshot, &data_dir)?;
     if cfg!(target_os = "macos") {
-        let _ = crate::macos::sync_macos_widgetkit_container(snapshot);
+        if let Err(e) = crate::macos::sync_macos_widgetkit_container(snapshot) {
+            tracing::warn!("failed to sync macOS WidgetKit container: {e}");
+        }
     }
     Ok(())
 }
@@ -117,5 +119,56 @@ mod tests {
             assert!(card["body"].is_array());
             assert!(card["actions"].is_array());
         }
+    }
+
+    #[test]
+    fn adaptive_cards_bundle_roundtrips_to_disk() {
+        use crate::adaptive_cards::write_adaptive_cards_bundle;
+        let dir = std::env::temp_dir().join(format!(
+            "citetrack-os-cards-{}",
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        let snap = sample_snapshot();
+        let out = write_adaptive_cards_bundle(&snap, &dir).expect("bundle write");
+        for name in ["small_card.json", "medium_card.json", "large_card.json"] {
+            let raw = std::fs::read(out.join(name)).expect("card file");
+            let card: serde_json::Value = serde_json::from_slice(&raw).expect("valid json");
+            assert_eq!(card["type"], "AdaptiveCard");
+        }
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn macos_plist_escapes_xml_metacharacters() {
+        // Pure-function check: a binary path containing XML metacharacters must
+        // be escaped before being embedded in the LaunchAgent plist.
+        let escaped = crate::macos::imp::xml_escape_for_test(
+            "/opt/x&y/app\"<weird>'name'",
+        );
+        assert!(!escaped.contains('&') || escaped.contains("&amp;"));
+        assert_eq!(
+            escaped,
+            "/opt/x&amp;y/app&quot;&lt;weird&gt;&apos;name&apos;"
+        );
+        // Round trip: unescaping yields the original path.
+        let roundtrip = escaped
+            .replace("&amp;", "&")
+            .replace("&lt;", "<")
+            .replace("&gt;", ">")
+            .replace("&quot;", "\"")
+            .replace("&apos;", "'");
+        assert_eq!(roundtrip, "/opt/x&y/app\"<weird>'name'");
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn linux_desktop_exec_escapes_shell_metacharacters() {
+        let escaped = crate::linux::imp::escape_desktop_exec_arg_for_test("/opt/a b/\"$app`\"");
+        assert_eq!(escaped, "/opt/a b/\\\"\\$app\\`\\\"");
+        assert!(!escaped.contains("\"$"));
     }
 }

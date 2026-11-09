@@ -300,7 +300,10 @@ mod linux_app {
                 let rt = tokio::runtime::Builder::new_current_thread()
                     .enable_all()
                     .build()
-                    .unwrap();
+                    .unwrap_or_else(|e| {
+                        eprintln!("CiteTrack widget: failed to build D-Bus runtime: {e}");
+                        return;
+                    });
                 rt.block_on(async move {
                     let iface = DaemonDbus { service: svc_clone };
                     if let Ok(_conn) = zbus::connection::Builder::session()
@@ -368,8 +371,43 @@ mod linux_app {
                 svc.db(),
                 chrono::Utc::now().date_naive(),
             )
-            .unwrap()
+            .unwrap_or_else(|_| fallback_snapshot())
         })
+    }
+
+    /// Last-resort static snapshot used when both the DB read and the snapshot
+    /// build fail (e.g. corrupted store): keeps the widget alive instead of
+    /// panicking mid-render.
+    fn fallback_snapshot() -> WidgetSnapshot {
+        WidgetSnapshot {
+            schema_version: 1,
+            generated_at: chrono::Utc::now().to_rfc3339(),
+            target_id: "unconfigured".to_string(),
+            display_name: "CiteTrack".to_string(),
+            subtitle: "Add a Google Scholar profile to start".to_string(),
+            scholar_url: String::new(),
+            menu_bar_text: "CiteTrack".to_string(),
+            total_citations: 0,
+            total_citations_5y: 0,
+            formatted_total: "0".to_string(),
+            delta_7d: 0,
+            delta_30d: 0,
+            formatted_delta: "+0".to_string(),
+            h_index: 0,
+            h_index_5y: 0,
+            i10_index: 0,
+            i10_index_5y: 0,
+            independent_ratio_pct: 100.0,
+            current_year_label: chrono::Utc::now().format("%Y").to_string(),
+            current_year_citations: 0,
+            yearly_counts: Vec::new(),
+            sparkline_points: vec![0.0, 0.0, 0.0, 0.0],
+            sparkline_labels: Vec::new(),
+            h_index_road_line: "Paste your Google Scholar URL in Studio".to_string(),
+            rising_topic: None,
+            notable_headline: "Waiting for first profile sync".to_string(),
+            highlighted_papers: Vec::new(),
+        }
     }
 
     fn activate_menubar_popover_card(
@@ -675,10 +713,16 @@ mod linux_app {
                 let svc_bg: CiteTrackService = (*svc).clone();
                 let (tx, rx) = std::sync::mpsc::channel();
                 std::thread::spawn(move || {
-                    let rt = tokio::runtime::Builder::new_current_thread()
+                    let rt = match tokio::runtime::Builder::new_current_thread()
                         .enable_all()
                         .build()
-                        .unwrap();
+                    {
+                        Ok(rt) => rt,
+                        Err(e) => {
+                            eprintln!("CiteTrack widget: failed to build sync runtime: {e}");
+                            return;
+                        }
+                    };
                     let _ = rt.block_on(svc_bg.sync_all(None));
                     let _ = tx.send(load_snapshot(&svc_bg));
                 });
@@ -687,12 +731,18 @@ mod linux_app {
                 let l_ui = l_cell.clone();
                 let c_ui = c_ref.clone();
                 glib::timeout_add_local(Duration::from_millis(150), move || {
-                    if let Ok(fresh) = rx.try_recv() {
-                        *s_ui.borrow_mut() = fresh.clone();
-                        rerender_widget_container(&c_ui, &fresh, p_ui.get(), l_ui.get());
-                        glib::ControlFlow::Break
-                    } else {
-                        glib::ControlFlow::Continue
+                    match rx.try_recv() {
+                        Ok(fresh) => {
+                            *s_ui.borrow_mut() = fresh.clone();
+                            rerender_widget_container(&c_ui, &fresh, p_ui.get(), l_ui.get());
+                            glib::ControlFlow::Break
+                        }
+                        // The sender dropped (thread finished or died without
+                        // sending): stop polling so this timer doesn't run forever.
+                        Err(std::sync::mpsc::TryRecvError::Disconnected) => {
+                            glib::ControlFlow::Break
+                        }
+                        Err(std::sync::mpsc::TryRecvError::Empty) => glib::ControlFlow::Continue,
                     }
                 });
             });
@@ -1116,10 +1166,16 @@ mod linux_app {
                 let svc_bg: CiteTrackService = (*svc).clone();
                 let (tx, rx) = std::sync::mpsc::channel();
                 std::thread::spawn(move || {
-                    let rt = tokio::runtime::Builder::new_current_thread()
+                    let rt = match tokio::runtime::Builder::new_current_thread()
                         .enable_all()
                         .build()
-                        .unwrap();
+                    {
+                        Ok(rt) => rt,
+                        Err(e) => {
+                            eprintln!("CiteTrack widget: failed to build sync runtime: {e}");
+                            return;
+                        }
+                    };
                     let _ = rt.block_on(svc_bg.sync_all(None));
                     let _ = tx.send(load_snapshot(&svc_bg));
                 });
@@ -1127,14 +1183,19 @@ mod linux_app {
                 let c_ui = cont_ref.clone();
                 let w_ui = win_ref.clone();
                 glib::timeout_add_local(Duration::from_millis(150), move || {
-                    if let Ok(fresh) = rx.try_recv() {
-                        while let Some(ch) = c_ui.first_child() {
-                            c_ui.remove(&ch);
+                    match rx.try_recv() {
+                        Ok(fresh) => {
+                            while let Some(ch) = c_ui.first_child() {
+                                c_ui.remove(&ch);
+                            }
+                            c_ui.append(&build_menubar_popover_surface(&fresh, &svc_ui, &c_ui, &w_ui));
+                            glib::ControlFlow::Break
                         }
-                        c_ui.append(&build_menubar_popover_surface(&fresh, &svc_ui, &c_ui, &w_ui));
-                        glib::ControlFlow::Break
-                    } else {
-                        glib::ControlFlow::Continue
+                        // Sender dropped without a result: stop polling.
+                        Err(std::sync::mpsc::TryRecvError::Disconnected) => {
+                            glib::ControlFlow::Break
+                        }
+                        Err(std::sync::mpsc::TryRecvError::Empty) => glib::ControlFlow::Continue,
                     }
                 });
             });

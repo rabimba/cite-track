@@ -161,17 +161,15 @@ pub fn parse_scholar_profile_html(
             .and_then(|digits| digits.parse::<i64>().ok())
             .unwrap_or(0);
 
-        let pub_year = row
-            .select(&pub_year_sel)
-            .find_map(|e| {
-                let txt = e.text().collect::<String>();
-                let digits: String = txt.chars().filter(|c| c.is_ascii_digit()).collect();
-                if digits.len() == 4 {
-                    digits.parse::<i32>().ok()
-                } else {
-                    None
-                }
-            });
+        let pub_year = row.select(&pub_year_sel).find_map(|e| {
+            let txt = e.text().collect::<String>();
+            let digits: String = txt.chars().filter(|c| c.is_ascii_digit()).collect();
+            if digits.len() == 4 {
+                digits.parse::<i32>().ok()
+            } else {
+                None
+            }
+        });
 
         let fallback_topics = extract_fallback_topics(&title, &venue);
 
@@ -190,7 +188,11 @@ pub fn parse_scholar_profile_html(
             openalex_work_id: None,
             s2_paper_id: None,
             topics: fallback_topics,
-            independent_citations: citation_count,
+            // Raw counts: Scholar scrape has no self/independent split. Leaving
+            // these at 0 keeps the DB upsert's `> 0` guard from clobbering
+            // enriched values computed from discovered citing works; enrichment
+            // then establishes independent + self == citation_count.
+            independent_citations: 0,
             self_citations: 0,
             influential_citations: 0,
         });
@@ -258,10 +260,8 @@ pub fn parse_scholar_profile_html(
                 .unwrap_or(0);
             if let Some(style) = bar.value().attr("style") {
                 if let Some(z_part) = style.split("z-index:").nth(1) {
-                    let digits: String = z_part
-                        .chars()
-                        .take_while(|c| c.is_ascii_digit())
-                        .collect();
+                    let digits: String =
+                        z_part.chars().take_while(|c| c.is_ascii_digit()).collect();
                     if let Ok(z) = digits.parse::<usize>() {
                         if z >= 1 && z <= years.len() {
                             let target_year = &years[years.len() - z];
@@ -327,10 +327,7 @@ pub async fn fetch_scholar_profile(
 
     let resp = client
         .get(&scholar_url)
-        .header(
-            reqwest::header::ACCEPT_LANGUAGE,
-            "en-US,en;q=0.9",
-        )
+        .header(reqwest::header::ACCEPT_LANGUAGE, "en-US,en;q=0.9")
         .send()
         .await?;
 
@@ -370,12 +367,14 @@ pub fn extract_fallback_topics(title: &str, venue: &str) -> Vec<PaperTopic> {
         ("cryptograph", "Applied Cryptography"),
     ];
 
-    let combined = format!("{} {}", title.to_ascii_lowercase(), venue.to_ascii_lowercase());
+    let combined = format!(
+        "{} {}",
+        title.to_ascii_lowercase(),
+        venue.to_ascii_lowercase()
+    );
     let mut matched = Vec::new();
     for (needle, label) in DOMAIN_PHRASES {
-        if combined.contains(needle)
-            && !matched.iter().any(|t: &PaperTopic| t.name == *label)
-        {
+        if combined.contains(needle) && !matched.iter().any(|t: &PaperTopic| t.name == *label) {
             matched.push(PaperTopic {
                 name: (*label).to_string(),
                 score: 0.78,
@@ -388,9 +387,32 @@ pub fn extract_fallback_topics(title: &str, venue: &str) -> Vec<PaperTopic> {
 
     if matched.is_empty() {
         const STOPWORDS: &[&str] = &[
-            "the", "and", "for", "with", "from", "towards", "using", "via", "into", "over",
-            "under", "study", "analysis", "based", "approach", "framework", "system", "systems",
-            "model", "models", "novel", "efficient", "scalable", "deep", "learning", "neural",
+            "the",
+            "and",
+            "for",
+            "with",
+            "from",
+            "towards",
+            "using",
+            "via",
+            "into",
+            "over",
+            "under",
+            "study",
+            "analysis",
+            "based",
+            "approach",
+            "framework",
+            "system",
+            "systems",
+            "model",
+            "models",
+            "novel",
+            "efficient",
+            "scalable",
+            "deep",
+            "learning",
+            "neural",
         ];
         let words: Vec<String> = title
             .split(|c: char| !c.is_ascii_alphanumeric())

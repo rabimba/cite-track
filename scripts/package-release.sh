@@ -262,7 +262,9 @@ package_macos() {
     cp target/release/citetrack "$STAGE_ROOT/macos-bin/citetrack"
   fi
 
-  npx tauri build "${tauri_target_args[@]}" --bundles app,dmg -- --features custom-protocol
+  local tauri_build_args=(--bundles app,dmg)
+  [[ ${#tauri_target_args[@]} -gt 0 ]] && tauri_build_args=("${tauri_target_args[@]}" "${tauri_build_args[@]}")
+  npx tauri build "${tauri_build_args[@]}" -- --features custom-protocol
 
   local dmg_src
   dmg_src="$(find target -path "*/release/bundle/dmg/*.dmg" | head -n 1 || true)"
@@ -272,6 +274,9 @@ package_macos() {
 
   local app_src
   app_src="$(find target -path "*/release/bundle/macos/*.app" -maxdepth 5 | head -n 1 || true)"
+  if [[ -n "$app_src" && -x "$ROOT_DIR/scripts/build-macos-widget.sh" ]]; then
+    "$ROOT_DIR/scripts/build-macos-widget.sh" "$app_src"
+  fi
   local mac_pkg_name="citetrack-${VERSION}-macos"
   mkdir -p "$STAGE_ROOT/$mac_pkg_name"
   if [[ -n "$app_src" ]]; then

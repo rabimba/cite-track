@@ -6,6 +6,7 @@ export const SmoothSparklineSvg: React.FC<{
   width?: number;
   height?: number;
 }> = ({ points, width = 120, height = 36 }) => {
+  const gradientId = React.useId();
   if (!points || points.length < 2) return null;
   const pad = 4;
   const stepX = (width - pad * 2) / (points.length - 1);
@@ -31,12 +32,12 @@ export const SmoothSparklineSvg: React.FC<{
   return (
     <svg width={width} height={height} viewBox={`0 0 ${width} ${height}`} aria-label="Citation momentum sparkline">
       <defs>
-        <linearGradient id="sparkFill" x1="0" y1="0" x2="0" y2="1">
+        <linearGradient id={gradientId} x1="0" y1="0" x2="0" y2="1">
           <stop offset="0%" stopColor="var(--emerald)" stopOpacity="0.26" />
           <stop offset="100%" stopColor="var(--emerald)" stopOpacity="0.0" />
         </linearGradient>
       </defs>
-      <path d={areaD} fill="url(#sparkFill)" />
+      <path d={areaD} fill={`url(#${gradientId})`} />
       <path d={d} fill="none" stroke="var(--emerald)" strokeWidth="1.85" strokeLinecap="round" />
       <circle cx={last.x} cy={last.y} r="2.8" fill="var(--emerald)" />
     </svg>
@@ -47,7 +48,11 @@ export const YearlyHistogramSvg: React.FC<{
   yearlyCounts: Record<string, number>;
   compact?: boolean;
 }> = ({ yearlyCounts, compact = false }) => {
-  const entries = Object.entries(yearlyCounts).slice(-8);
+  // Sort by year key first so "last 8" is the most recent 8 years regardless
+  // of key insertion order.
+  const entries = Object.entries(yearlyCounts)
+    .sort(([a], [b]) => (a < b ? -1 : a > b ? 1 : 0))
+    .slice(-8);
   if (entries.length === 0) {
     return <div style={{ fontSize: 12.5, color: 'var(--fg-muted)' }}>No yearly history yet</div>;
   }

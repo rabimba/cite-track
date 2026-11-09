@@ -47,12 +47,15 @@
       }
     ],
     "security": {
-      "csp": null
+      "csp": "default-src 'self'; style-src 'self' 'unsafe-inline'; img-src 'self' data: blob:; connect-src ipc: http://ipc.localhost; script-src 'self'; font-src 'self'; object-src 'none'; base-uri 'self'; form-action 'self'; frame-ancestors 'none'"
     }
   },
   "bundle": {
     "active": true,
     "targets": ["deb", "appimage", "dmg", "app", "nsis"],
+    "publisher": "Rabimba Karanjai",
+    "homepage": "https://rabimba.github.io",
+    "copyright": "Created by Rabimba Karanjai — https://rabimba.github.io",
     "icon": [
       "icons/32x32.png",
       "icons/128x128.png",

@@ -3,7 +3,6 @@ import AppIntents
 import SwiftUI
 import WidgetKit
 
-private let appGroupSuiteName = "group.org.citetrack.shared"
 private let activeLensKey = "CiteTrackWidgetActiveLens"
 
 public struct CycleMetricLensIntent: AppIntent {
@@ -13,7 +12,7 @@ public struct CycleMetricLensIntent: AppIntent {
     public init() {}
 
     public func perform() async throws -> some IntentResult {
-        let defaults = UserDefaults(suiteName: appGroupSuiteName) ?? .standard
+        let defaults = UserDefaults.standard
         let next = (defaults.integer(forKey: activeLensKey) + 1) % 4
         defaults.set(next, forKey: activeLensKey)
         WidgetCenter.shared.reloadAllTimelines()
@@ -55,7 +54,7 @@ public struct CiteTrackTimelineProvider: TimelineProvider {
     public init() {}
 
     private func currentLens() -> Int {
-        let defaults = UserDefaults(suiteName: appGroupSuiteName) ?? .standard
+        let defaults = UserDefaults.standard
         return max(0, min(3, defaults.integer(forKey: activeLensKey)))
     }
 
@@ -184,9 +183,9 @@ struct CiteTrackWidgetEntryView: View {
                                 .monospacedDigit()
                             Spacer()
                             VStack(alignment: .trailing, spacing: 2) {
-                                Text("5y h\(s.hIndex5y) · i10 \(s.i10Index5y)")
+                                Text("5y h\(s.hIndex5y ?? 0) · i10 \(s.i10Index5y ?? 0)")
                                     .font(.system(size: 11, weight: .semibold))
-                                Text("5y cites: \(s.totalCitations5y)")
+                                Text("5y cites: \(s.totalCitations5y ?? 0)")
                                     .font(.system(size: 10.5))
                                     .foregroundStyle(.secondary)
                             }
@@ -200,7 +199,7 @@ struct CiteTrackWidgetEntryView: View {
                     } else if entry.lens == 2 {
                         // LENS 2: YEARLY VELOCITY & HISTOGRAM
                         HStack(spacing: 6) {
-                            Text("\(s.currentYearLabel) Velocity")
+                            Text("\(s.currentYearLabel ?? "2026") Velocity")
                                 .font(.system(size: 12, weight: .semibold))
                                 .foregroundStyle(.secondary)
                             Spacer()
@@ -208,14 +207,14 @@ struct CiteTrackWidgetEntryView: View {
                         }
 
                         HStack(alignment: .bottom, spacing: 10) {
-                            Text("\(s.currentYearCitations)")
+                            Text("\(s.currentYearCitations ?? 0)")
                                 .font(.system(size: family == .systemSmall ? 30 : 34, weight: .bold, design: .rounded))
                                 .monospacedDigit()
 
-                            if family != .systemSmall && !s.yearlyCounts.isEmpty {
-                                let maxCount = max(1, s.yearlyCounts.map(\.count).max() ?? 1)
+                            if family != .systemSmall, let yearlyCounts = s.yearlyCounts, !yearlyCounts.isEmpty {
+                                let maxCount = max(1, yearlyCounts.map(\.count).max() ?? 1)
                                 HStack(alignment: .bottom, spacing: 4) {
-                                    ForEach(s.yearlyCounts.suffix(6), id: \.year) { bar in
+                                    ForEach(yearlyCounts.suffix(6), id: \.year) { bar in
                                         RoundedRectangle(cornerRadius: 2.5)
                                             .fill(bar.year == s.currentYearLabel ? Color.mint : Color.secondary.opacity(0.4))
                                             .frame(width: 8, height: max(4, CGFloat(bar.count) / CGFloat(maxCount) * 28))

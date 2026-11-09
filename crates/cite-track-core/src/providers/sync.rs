@@ -10,7 +10,9 @@ use reqwest::Client;
 use std::collections::HashMap;
 use std::time::Duration;
 
-const TOTAL_MILESTONES: &[i64] = &[10, 25, 50, 100, 250, 500, 1_000, 2_500, 5_000, 10_000, 25_000];
+const TOTAL_MILESTONES: &[i64] = &[
+    10, 25, 50, 100, 250, 500, 1_000, 2_500, 5_000, 10_000, 25_000,
+];
 
 pub fn build_polite_http_client() -> Result<Client> {
     Client::builder()
@@ -41,26 +43,23 @@ pub async fn sync_profile_with_date(
         .map(|p| (p.id.clone(), p))
         .collect();
 
-    let (fetched_profile, snapshot, fetched_papers) = match fetch_scholar_profile(
-        client,
-        endpoints,
-        profile_id,
-        &captured_date,
-        &captured_at,
-    )
-    .await
-    {
-        Ok(res) => res,
-        Err(CiteTrackError::ScholarRateLimited(reason)) => {
-            return Ok(SyncReport {
-                synced_profiles: 0,
-                total_new_citations: 0,
-                new_notable_events: Vec::new(),
-                warnings: vec![format!("Profile {profile_id}: Scholar rate-limited ({reason})")],
-            });
-        }
-        Err(e) => return Err(e),
-    };
+    let (fetched_profile, snapshot, fetched_papers) =
+        match fetch_scholar_profile(client, endpoints, profile_id, &captured_date, &captured_at)
+            .await
+        {
+            Ok(res) => res,
+            Err(CiteTrackError::ScholarRateLimited(reason)) => {
+                return Ok(SyncReport {
+                    synced_profiles: 0,
+                    total_new_citations: 0,
+                    new_notable_events: Vec::new(),
+                    warnings: vec![format!(
+                        "Profile {profile_id}: Scholar rate-limited ({reason})"
+                    )],
+                });
+            }
+            Err(e) => return Err(e),
+        };
 
     db.upsert_profile(&fetched_profile)?;
     db.record_snapshot_and_papers(&snapshot, &fetched_papers)?;
@@ -133,10 +132,7 @@ pub async fn sync_profile_with_date(
                         Some(&p.id),
                         "starred_cited",
                         &format!("Starred Paper Cited (+{p_delta})"),
-                        &format!(
-                            "\"{}\" reached {} citations.",
-                            p.title, p.citation_count
-                        ),
+                        &format!("\"{}\" reached {} citations.", p.title, p.citation_count),
                         p_delta,
                     )?);
                 }
@@ -153,16 +149,16 @@ pub async fn sync_profile_with_date(
                         ),
                         p_delta,
                     )?);
-                } else if old_p.citation_count < 100 && p.citation_count >= 100 {
+                }
+                // Independent check: a paper jumping 9 -> 105 crosses both
+                // thresholds in one sync and deserves both events.
+                if old_p.citation_count < 100 && p.citation_count >= 100 {
                     events.push(db.insert_notable_event(
                         profile_id,
                         Some(&p.id),
                         "paper_i100",
                         "Paper Crossed 100 Citations!",
-                        &format!(
-                            "\"{}\" reached {} citations.",
-                            p.title, p.citation_count
-                        ),
+                        &format!("\"{}\" reached {} citations.", p.title, p.citation_count),
                         p_delta,
                     )?);
                 }
@@ -244,11 +240,7 @@ pub async fn sync_profile_with_date(
             }
 
             // Recompute self vs independent citation counts from discovered citing works
-            let all_cw = db.list_citing_works_for_profile(profile_id)?;
-            let self_cites_for_paper = all_cw
-                .iter()
-                .filter(|c| c.cited_paper_id == paper.id && c.is_self_citation)
-                .count() as i64;
+            let self_cites_for_paper = db.count_self_citations(&paper.id)?;
             let self_capped = self_cites_for_paper.min(paper.citation_count);
             let independent = (paper.citation_count - self_capped).max(0);
 
@@ -292,11 +284,21 @@ pub async fn sync_all_profiles(
             // Polite spacing between multiple Scholar profiles
             tokio::time::sleep(Duration::from_millis(1200)).await;
         }
-        let rep = sync_profile_with_date(db, client, endpoints, &p.id, override_date).await?;
-        aggregate.synced_profiles += rep.synced_profiles;
-        aggregate.total_new_citations += rep.total_new_citations;
-        aggregate.new_notable_events.extend(rep.new_notable_events);
-        aggregate.warnings.extend(rep.warnings);
+        // One profile failing (network error, parse error, ...) must not abort
+        // the remaining profiles: record a warning and keep going.
+        match sync_profile_with_date(db, client, endpoints, &p.id, override_date).await {
+            Ok(rep) => {
+                aggregate.synced_profiles += rep.synced_profiles;
+                aggregate.total_new_citations += rep.total_new_citations;
+                aggregate.new_notable_events.extend(rep.new_notable_events);
+                aggregate.warnings.extend(rep.warnings);
+            }
+            Err(e) => {
+                aggregate
+                    .warnings
+                    .push(format!("Profile {}: sync failed: {e}", p.id));
+            }
+        }
     }
     Ok(aggregate)
 }

@@ -1,7 +1,8 @@
-use crate::db::normalize_paper_title;
 use crate::error::Result;
 use crate::models::{CitingWork, Paper, PaperTopic, ProviderEndpoints};
-use crate::providers::{deterministic_citing_work_id, openalex::is_author_overlap};
+use crate::providers::{
+    deterministic_citing_work_id, match_fuzzy_title, openalex::is_author_overlap,
+};
 use chrono::Utc;
 use reqwest::Client;
 use serde::Deserialize;
@@ -85,7 +86,8 @@ pub async fn enrich_paper_via_s2(
     profile_author_name: &str,
 ) -> Result<Option<S2Enrichment>> {
     let base = endpoints.s2_base_url.trim_end_matches('/');
-    let encoded_query = url::form_urlencoded::byte_serialize(paper.title.as_bytes()).collect::<String>();
+    let encoded_query =
+        url::form_urlencoded::byte_serialize(paper.title.as_bytes()).collect::<String>();
     let search_url = format!(
         "{base}/paper/search?query={encoded_query}&limit=3&fields=paperId,title,influentialCitationCount,s2FieldsOfStudy"
     );
@@ -96,18 +98,14 @@ pub async fn enrich_paper_via_s2(
     }
 
     let parsed: S2SearchResp = resp.json().await?;
-    let target_norm = &paper.normalized_title;
-    let matched = parsed.data.into_iter().find(|hit| {
-        hit.title
-            .as_deref()
-            .map(|t| {
-                let n = normalize_paper_title(t);
-                n == *target_norm || n.contains(target_norm) || target_norm.contains(&n)
-            })
-            .unwrap_or(false)
-    });
-
-    let Some(hit) = matched else {
+    let matched = match_fuzzy_title(
+        parsed
+            .data
+            .into_iter()
+            .filter_map(|mut hit| hit.title.take().map(|t| (t, hit))),
+        &paper.normalized_title,
+    );
+    let Some((_matched_title, hit)) = matched else {
         return Ok(None);
     };
 
@@ -139,11 +137,8 @@ pub async fn enrich_paper_via_s2(
                         continue;
                     };
 
-                    let authors: Vec<String> = cp
-                        .authors
-                        .into_iter()
-                        .filter_map(|a| a.name)
-                        .collect();
+                    let authors: Vec<String> =
+                        cp.authors.into_iter().filter_map(|a| a.name).collect();
                     let is_self =
                         is_author_overlap(&authors, &paper.authors_text, profile_author_name);
 

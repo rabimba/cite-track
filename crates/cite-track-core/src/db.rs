@@ -11,10 +11,24 @@ use std::sync::{Arc, Mutex};
 
 const SCHEMA_SQL: &str = include_str!("../migrations/schema.sql");
 
+/// Current logical schema version, persisted via `PRAGMA user_version`.
+/// Bump when the schema changes; databases written by a *newer* version
+/// (higher `user_version`) are rejected at open time.
+const SCHEMA_USER_VERSION: i64 = 1;
+
 #[derive(Clone)]
 pub struct Database {
     conn: Arc<Mutex<Connection>>,
     path: Option<PathBuf>,
+}
+
+/// Recovers the Connection from a poisoned mutex: a prior panic while holding
+/// the lock does not necessarily leave SQLite itself in a bad state, and
+/// panicking on every subsequent call would cascade the failure.
+fn recover_conn(
+    poisoned: std::sync::PoisonError<std::sync::MutexGuard<'_, Connection>>,
+) -> std::sync::MutexGuard<'_, Connection> {
+    poisoned.into_inner()
 }
 
 impl Database {
@@ -39,12 +53,26 @@ impl Database {
             std::fs::create_dir_all(parent)?;
         }
         let conn = Connection::open(&path_buf)?;
+        // Reject databases written by a newer, unsupported schema version.
+        let existing_version: i64 = conn
+            .query_row("PRAGMA user_version", [], |r| r.get(0))
+            .unwrap_or(0);
+        if existing_version > SCHEMA_USER_VERSION {
+            return Err(CiteTrackError::Database(rusqlite::Error::ToSqlConversionFailure(
+                Box::from(format!(
+                    "database schema version {existing_version} is newer than supported version {SCHEMA_USER_VERSION}; upgrade CiteTrack first"
+                )),
+            )));
+        }
         conn.execute_batch(
             "PRAGMA journal_mode = WAL;
              PRAGMA synchronous = NORMAL;
              PRAGMA foreign_keys = ON;",
         )?;
         conn.execute_batch(SCHEMA_SQL)?;
+        if existing_version < SCHEMA_USER_VERSION {
+            conn.pragma_update(None, "user_version", SCHEMA_USER_VERSION)?;
+        }
         Ok(Self {
             conn: Arc::new(Mutex::new(conn)),
             path: Some(path_buf),
@@ -55,6 +83,7 @@ impl Database {
         let conn = Connection::open_in_memory()?;
         conn.execute_batch("PRAGMA foreign_keys = ON;")?;
         conn.execute_batch(SCHEMA_SQL)?;
+        conn.pragma_update(None, "user_version", SCHEMA_USER_VERSION)?;
         Ok(Self {
             conn: Arc::new(Mutex::new(conn)),
             path: None,
@@ -66,15 +95,24 @@ impl Database {
     }
 
     pub fn db_size_bytes(&self) -> u64 {
-        self.path
-            .as_ref()
-            .and_then(|p| std::fs::metadata(p).ok())
-            .map(|m| m.len())
-            .unwrap_or(0)
+        let Some(p) = self.path.as_ref() else {
+            return 0;
+        };
+        let mut total = std::fs::metadata(p).map(|m| m.len()).unwrap_or(0);
+        // SQLite in WAL mode keeps recent pages in -wal (and metadata in -shm);
+        // both are part of the database's on-disk footprint.
+        for suffix in ["-wal", "-shm"] {
+            let mut sidecar = p.as_os_str().to_owned();
+            sidecar.push(suffix);
+            total += std::fs::metadata(PathBuf::from(sidecar))
+                .map(|m| m.len())
+                .unwrap_or(0);
+        }
+        total
     }
 
     pub fn get_settings(&self) -> Result<AppSettings> {
-        let conn = self.conn.lock().unwrap();
+        let conn = self.conn.lock().unwrap_or_else(recover_conn);
         let raw: Option<String> = conn
             .query_row(
                 "SELECT value_json FROM app_settings WHERE key = 'core_settings'",
@@ -83,13 +121,21 @@ impl Database {
             )
             .optional()?;
         match raw {
-            Some(json) => Ok(serde_json::from_str(&json).unwrap_or_default()),
+            Some(json) => match serde_json::from_str::<AppSettings>(&json) {
+                Ok(settings) => Ok(settings),
+                Err(e) => {
+                    tracing::warn!(
+                        "Corrupt core_settings JSON in database; falling back to defaults: {e}"
+                    );
+                    Ok(AppSettings::default())
+                }
+            },
             None => Ok(AppSettings::default()),
         }
     }
 
     pub fn save_settings(&self, settings: &AppSettings) -> Result<()> {
-        let conn = self.conn.lock().unwrap();
+        let conn = self.conn.lock().unwrap_or_else(recover_conn);
         let json = serde_json::to_string(settings)?;
         conn.execute(
             "INSERT INTO app_settings (key, value_json) VALUES ('core_settings', ?1)
@@ -100,12 +146,15 @@ impl Database {
     }
 
     pub fn upsert_profile(&self, profile: &Profile) -> Result<()> {
-        let conn = self.conn.lock().unwrap();
+        let conn = self.conn.lock().unwrap_or_else(recover_conn);
         let existing_count: i64 =
             conn.query_row("SELECT COUNT(*) FROM profiles", [], |r| r.get(0))?;
         let make_primary = profile.is_primary || existing_count == 0;
         if make_primary {
-            conn.execute("UPDATE profiles SET is_primary = 0 WHERE id != ?1", params![profile.id])?;
+            conn.execute(
+                "UPDATE profiles SET is_primary = 0 WHERE id != ?1",
+                params![profile.id],
+            )?;
         }
         conn.execute(
             "INSERT INTO profiles (
@@ -139,26 +188,8 @@ impl Database {
         Ok(())
     }
 
-    pub fn set_primary_profile(&self, profile_id: &str) -> Result<()> {
-        let conn = self.conn.lock().unwrap();
-        let exists: Option<i64> = conn
-            .query_row("SELECT 1 FROM profiles WHERE id = ?1", params![profile_id], |r| {
-                r.get(0)
-            })
-            .optional()?;
-        if exists.is_none() {
-            return Err(CiteTrackError::ProfileNotFound(profile_id.to_string()));
-        }
-        conn.execute("UPDATE profiles SET is_primary = 0", [])?;
-        conn.execute(
-            "UPDATE profiles SET is_primary = 1 WHERE id = ?1",
-            params![profile_id],
-        )?;
-        Ok(())
-    }
-
     pub fn delete_profile(&self, profile_id: &str) -> Result<()> {
-        let conn = self.conn.lock().unwrap();
+        let conn = self.conn.lock().unwrap_or_else(recover_conn);
         conn.execute("DELETE FROM profiles WHERE id = ?1", params![profile_id])?;
         let primary_count: i64 = conn.query_row(
             "SELECT COUNT(*) FROM profiles WHERE is_primary = 1",
@@ -175,7 +206,7 @@ impl Database {
     }
 
     pub fn list_profiles(&self) -> Result<Vec<Profile>> {
-        let conn = self.conn.lock().unwrap();
+        let conn = self.conn.lock().unwrap_or_else(recover_conn);
         let mut stmt = conn.prepare(
             "SELECT id, display_name, affiliation, avatar_url, scholar_url,
                     openalex_author_id, s2_author_id, orcid, is_primary, created_at, last_synced_at
@@ -202,7 +233,7 @@ impl Database {
     }
 
     pub fn get_profile(&self, profile_id: &str) -> Result<Option<Profile>> {
-        let conn = self.conn.lock().unwrap();
+        let conn = self.conn.lock().unwrap_or_else(recover_conn);
         conn.query_row(
             "SELECT id, display_name, affiliation, avatar_url, scholar_url,
                     openalex_author_id, s2_author_id, orcid, is_primary, created_at, last_synced_at
@@ -229,7 +260,7 @@ impl Database {
     }
 
     pub fn upsert_group(&self, group: &ProfileGroup) -> Result<()> {
-        let mut conn = self.conn.lock().unwrap();
+        let mut conn = self.conn.lock().unwrap_or_else(recover_conn);
         let tx = conn.transaction()?;
         tx.execute(
             "INSERT INTO profile_groups (id, name, deduplicate_shared_papers, created_at)
@@ -240,7 +271,11 @@ impl Database {
             params![
                 group.id,
                 group.name,
-                if group.deduplicate_shared_papers { 1 } else { 0 },
+                if group.deduplicate_shared_papers {
+                    1
+                } else {
+                    0
+                },
                 group.created_at
             ],
         )?;
@@ -250,7 +285,9 @@ impl Database {
         )?;
         for pid in &group.member_profile_ids {
             let exists: Option<i64> = tx
-                .query_row("SELECT 1 FROM profiles WHERE id = ?1", params![pid], |r| r.get(0))
+                .query_row("SELECT 1 FROM profiles WHERE id = ?1", params![pid], |r| {
+                    r.get(0)
+                })
                 .optional()?;
             if exists.is_some() {
                 tx.execute(
@@ -264,25 +301,23 @@ impl Database {
     }
 
     pub fn delete_group(&self, group_id: &str) -> Result<()> {
-        let conn = self.conn.lock().unwrap();
-        conn.execute("DELETE FROM profile_groups WHERE id = ?1", params![group_id])?;
+        let conn = self.conn.lock().unwrap_or_else(recover_conn);
+        conn.execute(
+            "DELETE FROM profile_groups WHERE id = ?1",
+            params![group_id],
+        )?;
         Ok(())
     }
 
     pub fn list_groups(&self) -> Result<Vec<ProfileGroup>> {
-        let conn = self.conn.lock().unwrap();
+        let conn = self.conn.lock().unwrap_or_else(recover_conn);
         let mut stmt = conn.prepare(
             "SELECT id, name, deduplicate_shared_papers, created_at
              FROM profile_groups ORDER BY name ASC",
         )?;
         let groups_base: Vec<(String, String, bool, String)> = stmt
             .query_map([], |r| {
-                Ok((
-                    r.get(0)?,
-                    r.get(1)?,
-                    r.get::<_, i64>(2)? != 0,
-                    r.get(3)?,
-                ))
+                Ok((r.get(0)?, r.get(1)?, r.get::<_, i64>(2)? != 0, r.get(3)?))
             })?
             .collect::<std::result::Result<Vec<_>, _>>()?;
 
@@ -317,14 +352,22 @@ impl Database {
             }
 
             let effective_counts: Vec<i64> = if group.deduplicate_shared_papers {
+                // Two papers whose normalized titles both normalize away to ""
+                // (e.g. symbol-only titles) must not be treated as duplicates of
+                // each other, so empty keys are kept individually.
                 let mut by_norm: HashMap<String, i64> = HashMap::new();
+                let mut unkeyed: Vec<i64> = Vec::new();
                 for p in &all_papers {
+                    if p.normalized_title.is_empty() {
+                        unkeyed.push(p.citation_count);
+                        continue;
+                    }
                     let entry = by_norm.entry(p.normalized_title.clone()).or_insert(0);
                     if p.citation_count > *entry {
                         *entry = p.citation_count;
                     }
                 }
-                by_norm.into_values().collect()
+                by_norm.into_values().chain(unkeyed).collect()
             } else {
                 all_papers.iter().map(|p| p.citation_count).collect()
             };
@@ -351,7 +394,7 @@ impl Database {
         snapshot: &Snapshot,
         incoming_papers: &[Paper],
     ) -> Result<i64> {
-        let mut conn = self.conn.lock().unwrap();
+        let mut conn = self.conn.lock().unwrap_or_else(recover_conn);
         let tx = conn.transaction()?;
 
         // Previous snapshot's per-paper counts (excluding the same captured_date + year flag)
@@ -502,7 +545,7 @@ impl Database {
         self_citations: i64,
         influential_citations: i64,
     ) -> Result<()> {
-        let conn = self.conn.lock().unwrap();
+        let conn = self.conn.lock().unwrap_or_else(recover_conn);
         let topics_json = serde_json::to_string(topics)?;
         conn.execute(
             "UPDATE papers SET
@@ -529,7 +572,7 @@ impl Database {
     }
 
     pub fn set_paper_starred(&self, paper_id: &str, starred: bool) -> Result<()> {
-        let conn = self.conn.lock().unwrap();
+        let conn = self.conn.lock().unwrap_or_else(recover_conn);
         conn.execute(
             "UPDATE papers SET is_starred = ?2 WHERE id = ?1",
             params![paper_id, if starred { 1 } else { 0 }],
@@ -538,7 +581,7 @@ impl Database {
     }
 
     pub fn list_papers(&self, profile_id: &str) -> Result<Vec<Paper>> {
-        let conn = self.conn.lock().unwrap();
+        let conn = self.conn.lock().unwrap_or_else(recover_conn);
         let latest_snap_id: Option<i64> = conn
             .query_row(
                 "SELECT id FROM snapshots WHERE profile_id = ?1 AND is_year_snapshot = 0
@@ -588,7 +631,7 @@ impl Database {
     }
 
     pub fn latest_snapshot(&self, profile_id: &str) -> Result<Option<Snapshot>> {
-        let conn = self.conn.lock().unwrap();
+        let conn = self.conn.lock().unwrap_or_else(recover_conn);
         conn.query_row(
             "SELECT id, profile_id, captured_date, captured_at, is_year_snapshot,
                     total_citations, total_citations_5y, h_index, h_index_5y,
@@ -604,7 +647,7 @@ impl Database {
     }
 
     pub fn list_snapshots(&self, profile_id: &str) -> Result<Vec<Snapshot>> {
-        let conn = self.conn.lock().unwrap();
+        let conn = self.conn.lock().unwrap_or_else(recover_conn);
         let mut stmt = conn.prepare(
             "SELECT id, profile_id, captured_date, captured_at, is_year_snapshot,
                     total_citations, total_citations_5y, h_index, h_index_5y,
@@ -634,7 +677,7 @@ impl Database {
     }
 
     pub fn get_time_machine_state(&self, snapshot_id: i64) -> Result<Option<TimeMachineState>> {
-        let conn = self.conn.lock().unwrap();
+        let conn = self.conn.lock().unwrap_or_else(recover_conn);
         let snap: Option<Snapshot> = conn
             .query_row(
                 "SELECT id, profile_id, captured_date, captured_at, is_year_snapshot,
@@ -682,7 +725,7 @@ impl Database {
             .format("%Y-%m-%d")
             .to_string();
 
-        let conn = self.conn.lock().unwrap();
+        let conn = self.conn.lock().unwrap_or_else(recover_conn);
         let baseline: Option<i64> = conn
             .query_row(
                 "SELECT total_citations FROM snapshots
@@ -716,7 +759,7 @@ impl Database {
         days: i64,
         reference_date: NaiveDate,
     ) -> Result<HashMap<String, i64>> {
-        let conn = self.conn.lock().unwrap();
+        let conn = self.conn.lock().unwrap_or_else(recover_conn);
         let latest_id: Option<i64> = conn
             .query_row(
                 "SELECT id FROM snapshots WHERE profile_id = ?1 AND is_year_snapshot = 0
@@ -759,7 +802,7 @@ impl Database {
         };
 
         let mut stmt = conn.prepare(
-            "SELECT cur.paper_id, cur.citation_count - COALESCE(base.citation_count, cur.citation_count)
+            "SELECT cur.paper_id, cur.citation_count - COALESCE(base.citation_count, 0)
              FROM paper_history cur
              LEFT JOIN paper_history base ON base.snapshot_id = ?2 AND base.paper_id = cur.paper_id
              WHERE cur.snapshot_id = ?1",
@@ -776,7 +819,7 @@ impl Database {
     }
 
     pub fn paper_historical_deltas(&self, paper_id: &str) -> Result<Vec<i64>> {
-        let conn = self.conn.lock().unwrap();
+        let conn = self.conn.lock().unwrap_or_else(recover_conn);
         let mut stmt = conn.prepare(
             "SELECT ph.delta FROM paper_history ph
              JOIN snapshots s ON s.id = ph.snapshot_id
@@ -789,7 +832,7 @@ impl Database {
     }
 
     pub fn upsert_citing_work(&self, work: &CitingWork) -> Result<bool> {
-        let conn = self.conn.lock().unwrap();
+        let conn = self.conn.lock().unwrap_or_else(recover_conn);
         let already_exists: Option<i64> = conn
             .query_row(
                 "SELECT 1 FROM citing_works WHERE id = ?1",
@@ -830,7 +873,7 @@ impl Database {
     }
 
     pub fn list_citing_works_for_profile(&self, profile_id: &str) -> Result<Vec<CitingWork>> {
-        let conn = self.conn.lock().unwrap();
+        let conn = self.conn.lock().unwrap_or_else(recover_conn);
         let mut stmt = conn.prepare(
             "SELECT cw.id, cw.cited_paper_id, p.title, cw.title, cw.authors_json,
                     cw.venue, cw.pub_year, cw.doi_or_url, cw.intents_json,
@@ -865,6 +908,54 @@ impl Database {
             .map_err(Into::into)
     }
 
+    /// All paper_history rows for a profile (used by portable-bundle export so
+    /// historical per-paper counts survive round-trips).
+    pub fn list_paper_history(
+        &self,
+        profile_id: &str,
+    ) -> Result<Vec<crate::portability::PaperHistoryEntry>> {
+        let conn = self.conn.lock().unwrap_or_else(recover_conn);
+        let mut stmt = conn.prepare(
+            "SELECT ph.snapshot_id, ph.paper_id, ph.citation_count, ph.delta
+              FROM paper_history ph
+              JOIN snapshots s ON s.id = ph.snapshot_id
+              WHERE s.profile_id = ?1
+              ORDER BY s.captured_date ASC, s.id ASC, ph.paper_id ASC",
+        )?;
+        let rows = stmt.query_map(params![profile_id], |r| {
+            Ok(crate::portability::PaperHistoryEntry {
+                snapshot_id: r.get(0)?,
+                paper_id: r.get(1)?,
+                citation_count: r.get(2)?,
+                delta: r.get(3)?,
+            })
+        })?;
+        rows.collect::<std::result::Result<Vec<_>, _>>()
+            .map_err(Into::into)
+    }
+
+    /// COUNT query by cited_paper_id — O(1) index lookup instead of loading the
+    /// profile's entire citing-work list to count one paper's self citations.
+    pub fn count_self_citations(&self, paper_id: &str) -> Result<i64> {
+        let conn = self.conn.lock().unwrap_or_else(recover_conn);
+        let count: i64 = conn.query_row(
+            "SELECT COUNT(*) FROM citing_works WHERE cited_paper_id = ?1 AND is_self_citation = 1",
+            params![paper_id],
+            |r| r.get(0),
+        )?;
+        Ok(count)
+    }
+
+    /// Runs `f` inside a single SQLite transaction on the underlying connection.
+    /// Used by portability import so a mid-bundle failure rolls everything back.
+    pub fn with_transaction<T>(&self, f: impl FnOnce(&Connection) -> Result<T>) -> Result<T> {
+        let mut conn = self.conn.lock().unwrap_or_else(recover_conn);
+        let tx = conn.transaction()?;
+        let out = f(&tx)?;
+        tx.commit()?;
+        Ok(out)
+    }
+
     pub fn insert_notable_event(
         &self,
         profile_id: &str,
@@ -874,7 +965,7 @@ impl Database {
         detail: &str,
         delta_value: i64,
     ) -> Result<NotableEvent> {
-        let conn = self.conn.lock().unwrap();
+        let conn = self.conn.lock().unwrap_or_else(recover_conn);
         let created_at = Utc::now().to_rfc3339();
         conn.execute(
             "INSERT INTO notable_events (profile_id, paper_id, event_kind, title, detail, delta_value, is_read, created_at)
@@ -896,7 +987,7 @@ impl Database {
     }
 
     pub fn list_notable_events(&self, profile_id: &str, limit: usize) -> Result<Vec<NotableEvent>> {
-        let conn = self.conn.lock().unwrap();
+        let conn = self.conn.lock().unwrap_or_else(recover_conn);
         let mut stmt = conn.prepare(
             "SELECT id, profile_id, paper_id, event_kind, title, detail, delta_value, is_read, created_at
              FROM notable_events
@@ -918,15 +1009,6 @@ impl Database {
         })?;
         rows.collect::<std::result::Result<Vec<_>, _>>()
             .map_err(Into::into)
-    }
-
-    pub fn mark_events_read(&self, profile_id: &str) -> Result<()> {
-        let conn = self.conn.lock().unwrap();
-        conn.execute(
-            "UPDATE notable_events SET is_read = 1 WHERE profile_id = ?1",
-            params![profile_id],
-        )?;
-        Ok(())
     }
 }
 
@@ -969,8 +1051,11 @@ pub fn normalize_paper_title(title: &str) -> String {
     title
         .chars()
         .map(|c| {
-            if c.is_ascii_alphanumeric() {
-                c.to_ascii_lowercase()
+            // Unicode-aware: keep letters/digits from any script (CJK, accents,
+            // Cyrillic, ...) instead of only ASCII, so non-ASCII titles don't
+            // normalize to "".
+            if c.is_alphanumeric() {
+                c.to_lowercase().next().unwrap_or(c)
             } else {
                 ' '
             }
