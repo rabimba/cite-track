@@ -113,6 +113,7 @@ pub fn build_widget_snapshot(db: &Database, reference_date: NaiveDate) -> Result
                         gs.delta_30d
                     ),
                     highlighted_papers: Vec::new(),
+                    widget_preset: settings.widget_preset,
                 });
             }
         }
@@ -154,6 +155,7 @@ pub fn build_widget_snapshot(db: &Database, reference_date: NaiveDate) -> Result
             rising_topic: None,
             notable_headline: "Waiting for first profile sync".to_string(),
             highlighted_papers: Vec::new(),
+            widget_preset: settings.widget_preset,
         });
     };
 
@@ -305,6 +307,7 @@ pub fn build_widget_snapshot(db: &Database, reference_date: NaiveDate) -> Result
         rising_topic,
         notable_headline,
         highlighted_papers,
+        widget_preset: settings.widget_preset,
     })
 }
 

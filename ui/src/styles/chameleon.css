@@ -450,7 +450,7 @@ html, body, #root {
 }
 
 .widget-showcase-wrap {
-  padding: 18px;
+  padding: 16px;
   display: flex;
   align-items: center;
   justify-content: center;
@@ -459,26 +459,171 @@ html, body, #root {
 }
 
 .native-widget-card {
-  width: 312px;
-  padding: 18px 20px;
-  border-radius: 18px;
+  width: 316px;
+  padding: 14px 16px;
+  border-radius: 16px;
   background: var(--bg-card);
   border: 1px solid var(--border-card);
-  box-shadow: 0 12px 32px rgba(0, 0, 0, 0.16);
+  box-shadow: 0 10px 28px rgba(0, 0, 0, 0.16);
   display: flex;
   flex-direction: column;
   gap: 8px;
+  position: relative;
+}
+
+[data-os="windows"] .native-widget-card {
+  border-radius: 8px;
+  box-shadow: 0 4px 14px rgba(0, 0, 0, 0.22);
 }
 
 .native-widget-pill {
-  padding: 10px 18px;
+  padding: 9px 15px;
   border-radius: 999px;
   background: var(--bg-card);
   border: 1px solid var(--border-card);
-  box-shadow: 0 8px 24px rgba(0, 0, 0, 0.14);
+  box-shadow: 0 8px 22px rgba(0, 0, 0, 0.14);
   display: inline-flex;
   align-items: center;
-  gap: 12px;
+  gap: 10px;
+}
+
+[data-os="windows"] .native-widget-pill {
+  border-radius: 8px;
+}
+
+.widget-stat-chip {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  padding: 2px 7px;
+  border-radius: 5px;
+  font-size: 11px;
+  font-weight: 600;
+  color: var(--fg-secondary);
+  background: rgba(128, 128, 140, 0.11);
+  white-space: nowrap;
+}
+
+[data-theme="dark"] .widget-stat-chip {
+  background: rgba(255, 255, 255, 0.065);
+}
+
+.widget-utility-actions {
+  display: inline-flex;
+  align-items: center;
+  gap: 2px;
+  opacity: 0;
+  pointer-events: none;
+  transition: opacity 140ms ease;
+}
+
+.widget-surface-hover:hover .widget-utility-actions,
+.widget-surface-hover:focus-within .widget-utility-actions {
+  opacity: 1;
+  pointer-events: auto;
+}
+
+.widget-icon-btn {
+  width: 20px;
+  height: 20px;
+  padding: 0;
+  border: none;
+  border-radius: 4px;
+  background: transparent;
+  color: var(--fg-muted);
+  font-family: inherit;
+  font-size: 11px;
+  line-height: 1;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  cursor: pointer;
+  transition: background 110ms ease, color 110ms ease;
+}
+
+.widget-icon-btn:hover {
+  background: rgba(128, 128, 140, 0.18);
+  color: var(--fg-primary);
+}
+
+/* Standalone Tauri Desktop Widget Window: Single-Layer Frameless Surface & Zero Scrollbars */
+html[data-surface="widget"][data-tauri="true"],
+html[data-surface="widget"][data-tauri="true"] body,
+html[data-surface="widget"][data-tauri="true"] #root,
+html[data-surface="widget"][data-tauri="true"] .app-root {
+  overflow: hidden !important;
+  background: transparent !important;
+  width: 100%;
+  height: 100%;
+  min-height: 0;
+  user-select: none;
+}
+
+/* Windows 11 Fluent 2 Single-Layer DWM Acrylic Card:
+   DWM natively clips the HWND to 8px rounded corners (DWMWCP_ROUND), renders the 1px outer
+   surface stroke, and paints Desktop Acrylic (DWMSBT_TRANSIENTWINDOW_ACRYLIC) + elevation shadow.
+   Filling 100% of the frameless HWND eliminates any nested box-in-box halo or scrollbars. */
+html[data-surface="widget"][data-tauri="true"][data-os="windows"] .widget-showcase-wrap {
+  padding: 0;
+  width: 100vw;
+  height: 100vh;
+  min-height: 100vh;
+  display: block;
+  overflow: hidden;
+}
+
+html[data-surface="widget"][data-tauri="true"][data-os="windows"] .native-widget-card {
+  width: 100%;
+  height: 100%;
+  padding: 13px 15px;
+  border-radius: 0;
+  border: none;
+  box-shadow: none;
+  justify-content: space-between;
+  gap: 6px;
+}
+
+html[data-surface="widget"][data-tauri="true"][data-os="windows"] .native-widget-pill {
+  width: 100%;
+  height: 100%;
+  padding: 0 12px;
+  border-radius: 0;
+  border: none;
+  box-shadow: none;
+  display: flex;
+  justify-content: space-between;
+  gap: 8px;
+}
+
+html[data-surface="widget"][data-tauri="true"][data-os="windows"][data-theme="dark"] .native-widget-card,
+html[data-surface="widget"][data-tauri="true"][data-os="windows"][data-theme="dark"] .native-widget-pill {
+  background: linear-gradient(180deg, rgba(38, 38, 42, 0.72) 0%, rgba(27, 27, 31, 0.84) 100%);
+}
+
+html[data-surface="widget"][data-tauri="true"][data-os="windows"][data-theme="light"] .native-widget-card,
+html[data-surface="widget"][data-tauri="true"][data-os="windows"][data-theme="light"] .native-widget-pill {
+  background: linear-gradient(180deg, rgba(252, 252, 254, 0.82) 0%, rgba(242, 244, 248, 0.90) 100%);
+}
+
+html[data-surface="widget"][data-tauri="true"][data-os="macos"] .widget-showcase-wrap {
+  padding: 12px;
+  width: 100vw;
+  height: 100vh;
+  min-height: 100vh;
+  overflow: hidden;
+}
+
+html[data-surface="widget"][data-tauri="true"][data-os="macos"] .native-widget-card {
+  width: 100%;
+  height: 100%;
+  justify-content: space-between;
+}
+
+html[data-surface="widget"][data-tauri="true"][data-os="macos"] .native-widget-pill {
+  width: 100%;
+  height: 100%;
+  display: flex;
+  justify-content: space-between;
 }
 
 @media (max-width: 900px) {

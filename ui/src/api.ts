@@ -7,6 +7,7 @@ import type {
   ShareCardTheme,
   SyncReport,
   TimeMachineState,
+  WidgetPreset,
   WidgetSnapshot,
 } from './types';
 
@@ -19,6 +20,10 @@ declare global {
 }
 
 const isTauri = () => typeof window !== 'undefined' && Boolean(window.__TAURI_INTERNALS__?.invoke);
+
+export function isTauriRuntime(): boolean {
+  return isTauri();
+}
 
 async function tauriInvoke<T>(cmd: string, args?: Record<string, unknown>): Promise<T> {
   return window.__TAURI_INTERNALS__!.invoke<T>(cmd, args);
@@ -294,6 +299,35 @@ export async function openWidgetWindow(): Promise<void> {
     await tauriInvoke('cmd_toggle_widget');
   } else {
     window.open('/?surface=widget', '_blank');
+  }
+}
+
+export async function hideWidgetWindow(): Promise<void> {
+  if (isTauri()) {
+    await tauriInvoke('cmd_hide_widget');
+  }
+}
+
+export async function startWidgetDrag(): Promise<void> {
+  if (isTauri()) {
+    await tauriInvoke('cmd_start_widget_drag');
+  }
+}
+
+export async function setWidgetPreset(preset: WidgetPreset): Promise<AppSettings | null> {
+  if (isTauri()) {
+    return tauriInvoke<AppSettings>('cmd_set_widget_preset', { preset });
+  }
+  return null;
+}
+
+export async function syncWindowTheme(dark: boolean): Promise<void> {
+  if (isTauri()) {
+    try {
+      await tauriInvoke('cmd_sync_window_theme', { dark });
+    } catch {
+      // Best-effort native DWM theme synchronization
+    }
   }
 }
 

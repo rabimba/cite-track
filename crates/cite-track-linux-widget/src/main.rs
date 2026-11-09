@@ -407,6 +407,7 @@ mod linux_app {
             rising_topic: None,
             notable_headline: "Waiting for first profile sync".to_string(),
             highlighted_papers: Vec::new(),
+            widget_preset: Default::default(),
         }
     }
 

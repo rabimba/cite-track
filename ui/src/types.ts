@@ -266,6 +266,7 @@ export interface WidgetSnapshot {
   rising_topic: string | null;
   notable_headline: string;
   highlighted_papers: WidgetPaperItem[];
+  widget_preset?: WidgetPreset;
 }
 
 export interface SyncReport {

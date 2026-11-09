@@ -300,6 +300,12 @@ write_windows_install_ps1() {
   local out_file="$1"
   cat > "$out_file" <<'EOF'
 $ErrorActionPreference = "Stop"
+$Running = Get-Process -Name "cite-track", "citetrack" -ErrorAction SilentlyContinue
+if ($Running) {
+    $Running | Stop-Process -Force -ErrorAction SilentlyContinue
+    $Running | Wait-Process -Timeout 5 -ErrorAction SilentlyContinue
+    Start-Sleep -Milliseconds 400
+}
 $Dest = Join-Path $env:LOCALAPPDATA "Programs\CiteTrack"
 New-Item -ItemType Directory -Force -Path $Dest | Out-Null
 foreach ($Bin in @("cite-track.exe", "citetrack.exe")) {

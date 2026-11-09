@@ -110,6 +110,7 @@ mod tests {
                 delta: 4,
                 is_starred: true,
             }],
+            widget_preset: Default::default(),
         }
     }
 

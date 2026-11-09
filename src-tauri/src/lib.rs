@@ -1,7 +1,7 @@
 use cite_track_core::{
     models::{
         AppSettings, DashboardState, Profile, ProfileGroup, ShareCardTheme, SyncReport,
-        TimeMachineState, WidgetSnapshot,
+        TimeMachineState, WidgetPreset, WidgetSnapshot,
     },
     CiteTrackService,
 };
@@ -229,9 +229,72 @@ async fn cmd_save_settings(
         .map_err(|e| format!("save settings task failed: {e}"))?
         .map_err(|e| e.to_string())?;
     configure_launch_at_login_for_current_exe(settings.launch_at_login);
+    apply_widget_preset_geometry(&app, settings.widget_preset);
     apply_desktop_widget_pinning(&app, settings.widget_locked_click_through);
     refresh_tray_and_bridges(&app, &service.service);
     Ok(settings)
+}
+
+#[tauri::command]
+async fn cmd_set_widget_preset(
+    app: AppHandle,
+    service: State<'_, AppState>,
+    preset: WidgetPreset,
+) -> Result<AppSettings, String> {
+    let svc = service.service.clone();
+    let updated = tauri::async_runtime::spawn_blocking(move || -> Result<AppSettings, String> {
+        let mut settings = svc.db().get_settings().map_err(|e| e.to_string())?;
+        settings.widget_preset = preset;
+        svc.update_settings(&settings).map_err(|e| e.to_string())?;
+        Ok(settings)
+    })
+    .await
+    .map_err(|e| format!("set widget preset task failed: {e}"))??;
+
+    apply_widget_preset_geometry(&app, updated.widget_preset);
+    refresh_tray_and_bridges(&app, &service.service);
+    if let Some(studio) = app.get_webview_window("studio") {
+        let _ = studio.eval("window.dispatchEvent(new CustomEvent('citetrack:refresh'))");
+    }
+    Ok(updated)
+}
+
+#[tauri::command]
+fn cmd_hide_widget(app: AppHandle) -> Result<(), String> {
+    if let Some(wid) = app.get_webview_window("widget") {
+        let _ = wid.hide();
+    }
+    Ok(())
+}
+
+#[tauri::command]
+fn cmd_start_widget_drag(app: AppHandle) -> Result<(), String> {
+    if let Some(wid) = app.get_webview_window("widget") {
+        let _ = wid.start_dragging();
+    }
+    Ok(())
+}
+
+#[tauri::command]
+fn cmd_sync_window_theme(app: AppHandle, dark: bool) -> Result<(), String> {
+    #[cfg(target_os = "windows")]
+    for label in ["studio", "popover", "widget"] {
+        if let Some(win) = app.get_webview_window(label) {
+            if let Ok(hwnd) = win.hwnd() {
+                cite_track_os::windows::imp::set_hwnd_dark_mode(hwnd.0 as isize, dark);
+            }
+        }
+    }
+    let theme_name = if dark { "dark" } else { "light" };
+    let script = format!(
+        "window.dispatchEvent(new CustomEvent('citetrack:theme', {{ detail: '{theme_name}' }}))"
+    );
+    for label in ["popover", "widget"] {
+        if let Some(win) = app.get_webview_window(label) {
+            let _ = win.eval(&script);
+        }
+    }
+    Ok(())
 }
 
 fn is_desktop_app_executable(exe: &std::path::Path) -> bool {
@@ -239,6 +302,49 @@ fn is_desktop_app_executable(exe: &std::path::Path) -> bool {
         .and_then(|n| n.to_str())
         .map(|s| s.eq_ignore_ascii_case("cite-track"))
         .unwrap_or(false)
+}
+
+fn widget_logical_dimensions_for_preset(preset: WidgetPreset) -> (f64, f64) {
+    #[cfg(target_os = "windows")]
+    {
+        match preset {
+            WidgetPreset::MicroPill => (248.0, 50.0),
+            WidgetPreset::CompactCard => (316.0, 172.0),
+            WidgetPreset::LabCard => (328.0, 256.0),
+        }
+    }
+    #[cfg(not(target_os = "windows"))]
+    {
+        match preset {
+            WidgetPreset::MicroPill => (272.0, 74.0),
+            WidgetPreset::CompactCard => (340.0, 196.0),
+            WidgetPreset::LabCard => (352.0, 280.0),
+        }
+    }
+}
+
+fn apply_widget_preset_geometry(app: &AppHandle, preset: WidgetPreset) {
+    let (logical_w, logical_h) = widget_logical_dimensions_for_preset(preset);
+    if let Some(wid) = app.get_webview_window("widget") {
+        #[cfg(target_os = "windows")]
+        {
+            let scale = wid.scale_factor().unwrap_or(1.0);
+            let width_px = (logical_w * scale).round() as i32;
+            let height_px = (logical_h * scale).round() as i32;
+            if let Ok(hwnd) = wid.hwnd() {
+                cite_track_os::windows::imp::resize_widget_hwnd_preserving_anchor(
+                    hwnd.0 as isize,
+                    width_px,
+                    height_px,
+                );
+                return;
+            }
+        }
+        let _ = wid.set_size(tauri::Size::Logical(tauri::LogicalSize {
+            width: logical_w,
+            height: logical_h,
+        }));
+    }
 }
 
 fn apply_desktop_widget_pinning(app: &AppHandle, click_through: bool) {
@@ -586,12 +692,18 @@ fn toggle_desktop_widget_surface(app: &AppHandle) {
         if win.is_visible().unwrap_or(false) {
             let _ = win.hide();
         } else {
-            let _ = win.show();
-            let click_through = app
+            let (preset, click_through) = app
                 .try_state::<AppState>()
                 .and_then(|st| st.service.db().get_settings().ok())
-                .map(|s| s.widget_locked_click_through)
-                .unwrap_or(false);
+                .map(|s| (s.widget_preset, s.widget_locked_click_through))
+                .unwrap_or((WidgetPreset::CompactCard, false));
+            apply_widget_preset_geometry(app, preset);
+            let _ = win.show();
+            #[cfg(target_os = "windows")]
+            if let Ok(hwnd) = win.hwnd() {
+                cite_track_os::windows::imp::reveal_widget_hwnd(hwnd.0 as isize, click_through);
+            }
+            #[cfg(not(target_os = "windows"))]
             apply_desktop_widget_pinning(app, click_through);
         }
     }
@@ -798,6 +910,12 @@ fn publish_snapshot_to_bridges_and_tray(app: &AppHandle, snap: &WidgetSnapshot) 
     if let Err(e) = cite_track_os::sync_all_os_widget_bridges(snap) {
         tracing::warn!("failed to sync OS widget bridges: {e}");
     }
+    apply_widget_preset_geometry(app, snap.widget_preset);
+    for label in ["widget", "popover"] {
+        if let Some(win) = app.get_webview_window(label) {
+            let _ = win.eval("window.dispatchEvent(new CustomEvent('citetrack:refresh'))");
+        }
+    }
     let (header, metrics, indices, road, papers) = format_menu_rows(snap);
     let app_menu = app.clone();
     let _ = app.run_on_main_thread(move || {
@@ -978,21 +1096,22 @@ pub fn run_desktop(start_in_background: bool) {
         .setup(move |app| {
             let handle = app.handle().clone();
             #[cfg(any(target_os = "windows", target_os = "macos"))]
-            let initial_click_through = service
+            let (initial_preset, initial_click_through) = service
                 .db()
                 .get_settings()
-                .map(|s| s.widget_locked_click_through)
-                .unwrap_or(false);
+                .map(|s| (s.widget_preset, s.widget_locked_click_through))
+                .unwrap_or((WidgetPreset::CompactCard, false));
 
             // Configure OS-native window materials & wallpaper pinning
             #[cfg(target_os = "windows")]
             {
+                let is_dark = cite_track_os::windows::imp::is_windows_dark_mode();
                 if let Some(studio) = app.get_webview_window("studio") {
                     if let Ok(hwnd) = studio.hwnd() {
                         cite_track_os::windows::imp::apply_win11_surface_style(
                             hwnd.0 as isize,
                             false,
-                            true,
+                            is_dark,
                         );
                     }
                 }
@@ -1001,17 +1120,21 @@ pub fn run_desktop(start_in_background: bool) {
                         cite_track_os::windows::imp::apply_win11_surface_style(
                             hwnd.0 as isize,
                             true,
-                            true,
+                            is_dark,
                         );
                     }
                 }
+                apply_widget_preset_geometry(&handle, initial_preset);
                 if let Some(wid) = app.get_webview_window("widget") {
                     if let Ok(hwnd) = wid.hwnd() {
                         cite_track_os::windows::imp::apply_win11_surface_style(
                             hwnd.0 as isize,
                             true,
-                            true,
+                            is_dark,
                         );
+                        if !is_e2e_all_windows {
+                            cite_track_os::windows::imp::place_hwnd_top_right(hwnd.0 as isize);
+                        }
                         cite_track_os::windows::imp::pin_hwnd_to_desktop_wallpaper(
                             hwnd.0 as isize,
                             initial_click_through,
@@ -1022,6 +1145,7 @@ pub fn run_desktop(start_in_background: bool) {
 
             #[cfg(target_os = "macos")]
             {
+                apply_widget_preset_geometry(&handle, initial_preset);
                 if let Some(wid) = app.get_webview_window("widget") {
                     if let Ok(ns_win) = wid.ns_window() {
                         cite_track_os::macos::imp::pin_nswindow_to_desktop(
@@ -1315,6 +1439,10 @@ pub fn run_desktop(start_in_background: bool) {
             cmd_open_external_url,
             cmd_toggle_popover,
             cmd_toggle_widget,
+            cmd_set_widget_preset,
+            cmd_hide_widget,
+            cmd_start_widget_drag,
+            cmd_sync_window_theme,
         ])
         .run(tauri::generate_context!())
         .expect("Error while running CiteTrack desktop application");
@@ -1451,6 +1579,7 @@ mod tests {
                 delta: 4,
                 is_starred: true,
             }],
+            widget_preset: Default::default(),
         }
     }
 }

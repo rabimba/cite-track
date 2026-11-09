@@ -383,6 +383,8 @@ pub struct WidgetSnapshot {
     pub rising_topic: Option<String>,
     pub notable_headline: String,
     pub highlighted_papers: Vec<WidgetPaperItem>,
+    #[serde(default)]
+    pub widget_preset: WidgetPreset,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]

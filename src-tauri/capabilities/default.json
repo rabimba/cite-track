@@ -3,5 +3,5 @@
   "identifier": "default",
   "description": "Default capability for CiteTrack windows",
   "windows": ["studio", "popover", "widget"],
-  "permissions": ["core:default"]
+  "permissions": ["core:default", "core:window:allow-start-dragging"]
 }
