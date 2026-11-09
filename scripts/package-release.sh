@@ -6,6 +6,8 @@ cd "$ROOT_DIR"
 
 VERSION=""
 WITH_WINDOWS_CROSS=0
+WITH_WINDOWS_ARM64=0
+TARGET_OVERRIDE=""
 
 while [[ $# -gt 0 ]]; do
   case "$1" in
@@ -17,9 +19,17 @@ while [[ $# -gt 0 ]]; do
       WITH_WINDOWS_CROSS=1
       shift
       ;;
+    --with-windows-arm64)
+      WITH_WINDOWS_ARM64=1
+      shift
+      ;;
+    --target)
+      TARGET_OVERRIDE="$2"
+      shift 2
+      ;;
     *)
       echo "Unknown option: $1" >&2
-      echo "Usage: $0 [--version X.Y.Z] [--with-windows-cross]" >&2
+      echo "Usage: $0 [--version X.Y.Z] [--with-windows-cross] [--with-windows-arm64] [--target TRIPLE]" >&2
       exit 1
       ;;
   esac
@@ -286,63 +296,142 @@ package_macos() {
   tar -C "$STAGE_ROOT" -czf "$OUT_DIR/${mac_pkg_name}.tar.gz" "$mac_pkg_name"
 }
 
-package_windows_native() {
-  echo "==> Building Windows 11 release CLI & NSIS/MSI installers..."
-  cargo build --release -p cite-track-cli
-  npx tauri build --bundles nsis,msi -- --features custom-protocol
+write_windows_install_ps1() {
+  local out_file="$1"
+  cat > "$out_file" <<'EOF'
+$ErrorActionPreference = "Stop"
+$Dest = Join-Path $env:LOCALAPPDATA "Programs\CiteTrack"
+New-Item -ItemType Directory -Force -Path $Dest | Out-Null
+foreach ($Bin in @("cite-track.exe", "citetrack.exe")) {
+    $Src = Join-Path $PSScriptRoot $Bin
+    if (Test-Path $Src) {
+        Copy-Item -Force $Src (Join-Path $Dest $Bin)
+    }
+}
+$UiSrc = Join-Path $PSScriptRoot "ui"
+if (Test-Path $UiSrc) {
+    $UiDest = Join-Path $Dest "ui"
+    Remove-Item -Recurse -Force -ErrorAction SilentlyContinue $UiDest
+    Copy-Item -Recurse -Force $UiSrc $UiDest
+}
+$UserPath = [Environment]::GetEnvironmentVariable("Path", "User")
+$PathEntries = ($UserPath -split ";") | Where-Object { $_ -ne "" }
+if ($PathEntries -notcontains $Dest) {
+    $NewPath = (($PathEntries + $Dest) -join ";")
+    [Environment]::SetEnvironmentVariable("Path", $NewPath, "User")
+}
+$DesktopExe = Join-Path $Dest "cite-track.exe"
+if (Test-Path $DesktopExe) {
+    $StartMenuDir = Join-Path $env:APPDATA "Microsoft\Windows\Start Menu\Programs"
+    if (Test-Path $StartMenuDir) {
+        $WshShell = New-Object -ComObject WScript.Shell
+        $Shortcut = $WshShell.CreateShortcut((Join-Path $StartMenuDir "CiteTrack.lnk"))
+        $Shortcut.TargetPath = $DesktopExe
+        $Shortcut.WorkingDirectory = $Dest
+        $Shortcut.Description = "CiteTrack - Academic Citation Tracker and Desktop Widget"
+        $Shortcut.Save()
+    }
+}
+Write-Host "Installed CiteTrack to $Dest (Start Menu shortcut created; run 'cite-track.exe' or 'citetrack.exe serve-studio')"
+EOF
+}
 
+package_windows_target() {
+  local win_target="$1"
+  local win_arch_short="x64"
+  local win_arch_long="x86_64"
+  case "$win_target" in
+    aarch64-pc-windows-msvc)
+      win_arch_short="arm64"
+      win_arch_long="arm64"
+      ;;
+    x86_64-pc-windows-msvc)
+      win_arch_short="x64"
+      win_arch_long="x86_64"
+      ;;
+    *)
+      echo "Unsupported Windows target triple: $win_target" >&2
+      exit 1
+      ;;
+  esac
+
+  echo "==> Building Windows 11 (${win_target}) release CLI & NSIS installer..."
+  rustup target add "$win_target" >/dev/null 2>&1 || true
+  cargo build --release --target "$win_target" -p cite-track-cli
+
+  local tauri_bundles="nsis"
+  if [[ "$win_arch_short" == "x64" ]] && { command -v candle.exe >/dev/null 2>&1 || command -v candle >/dev/null 2>&1; }; then
+    tauri_bundles="nsis,msi"
+  fi
+  npx tauri build --target "$win_target" --bundles "$tauri_bundles" -- --features custom-protocol
+
+  local bundle_root="target/${win_target}/release/bundle"
   local nsis_src
-  nsis_src="$(find target/release/bundle/nsis -name "*-setup.exe" 2>/dev/null | head -n 1 || true)"
+  nsis_src="$(find "$bundle_root/nsis" -name "*-setup.exe" 2>/dev/null | head -n 1 || true)"
   if [[ -n "$nsis_src" ]]; then
-    cp "$nsis_src" "$OUT_DIR/CiteTrack_${VERSION}_windows_x64-setup.exe"
+    cp "$nsis_src" "$OUT_DIR/CiteTrack_${VERSION}_windows_${win_arch_short}-setup.exe"
   fi
 
   local msi_src
-  msi_src="$(find target/release/bundle/msi -name "*.msi" 2>/dev/null | head -n 1 || true)"
+  msi_src="$(find "$bundle_root/msi" -name "*.msi" 2>/dev/null | head -n 1 || true)"
   if [[ -n "$msi_src" ]]; then
-    cp "$msi_src" "$OUT_DIR/CiteTrack_${VERSION}_windows_x64.msi"
+    cp "$msi_src" "$OUT_DIR/CiteTrack_${VERSION}_windows_${win_arch_short}.msi"
   fi
 
-  local win_zip_dir="$STAGE_ROOT/citetrack-${VERSION}-windows-x86_64"
+  local win_zip_name="citetrack-${VERSION}-windows-${win_arch_long}"
+  local win_zip_dir="$STAGE_ROOT/$win_zip_name"
   mkdir -p "$win_zip_dir"
-  cp target/release/cite-track.exe "$win_zip_dir/cite-track.exe"
-  cp target/release/citetrack.exe "$win_zip_dir/citetrack.exe"
+  cp "target/${win_target}/release/cite-track.exe" "$win_zip_dir/cite-track.exe"
+  cp "target/${win_target}/release/citetrack.exe" "$win_zip_dir/citetrack.exe"
+  if [[ -d "ui/dist" ]]; then
+    cp -R "ui/dist" "$win_zip_dir/ui"
+  fi
   cp README.md "$win_zip_dir/README.md"
+  write_windows_install_ps1 "$win_zip_dir/install.ps1"
   if command -v 7z >/dev/null 2>&1; then
-    (cd "$STAGE_ROOT" && 7z a -tzip "$OUT_DIR/citetrack-${VERSION}-windows-x86_64.zip" "citetrack-${VERSION}-windows-x86_64" >/dev/null)
+    (cd "$STAGE_ROOT" && 7z a -tzip "$OUT_DIR/${win_zip_name}.zip" "$win_zip_name" >/dev/null)
   elif command -v zip >/dev/null 2>&1; then
-    (cd "$STAGE_ROOT" && zip -q -r "$OUT_DIR/citetrack-${VERSION}-windows-x86_64.zip" "citetrack-${VERSION}-windows-x86_64")
+    (cd "$STAGE_ROOT" && zip -q -r "$OUT_DIR/${win_zip_name}.zip" "$win_zip_name")
   elif command -v powershell.exe >/dev/null 2>&1; then
-    powershell.exe -NoProfile -Command "Compress-Archive -Force -Path '$win_zip_dir' -DestinationPath '$OUT_DIR/citetrack-${VERSION}-windows-x86_64.zip'"
+    powershell.exe -NoProfile -Command "Compress-Archive -Force -Path '$win_zip_dir' -DestinationPath '$OUT_DIR/${win_zip_name}.zip'"
+  fi
+}
+
+package_windows_native() {
+  local default_win_target="x86_64-pc-windows-msvc"
+  case "$HOST_ARCH" in
+    aarch64|arm64|ARM64) default_win_target="aarch64-pc-windows-msvc" ;;
+  esac
+  if [[ -n "$TARGET_OVERRIDE" ]]; then
+    package_windows_target "$TARGET_OVERRIDE"
+    return
+  fi
+  package_windows_target "$default_win_target"
+  if [[ "$WITH_WINDOWS_ARM64" -eq 1 && "$default_win_target" != "aarch64-pc-windows-msvc" ]]; then
+    package_windows_target "aarch64-pc-windows-msvc"
   fi
 }
 
 package_windows_cross_from_linux() {
-  echo "==> Cross-compiling Windows x86_64-pc-windows-msvc release CLI bundle via Docker..."
+  echo "==> Cross-compiling Windows x86_64 & ARM64 release CLI bundles via Docker..."
   docker build -t citetrack-win-cross -f docker/Dockerfile.windows-cross .
-  docker run --rm \
-    -v "$ROOT_DIR":/workspace \
-    -v citetrack-cargo-reg:/usr/local/cargo/registry \
-    -v citetrack-xwin-cache:/root/.cache/cargo-xwin \
-    citetrack-win-cross \
-    cargo xwin build --release --target x86_64-pc-windows-msvc -p cite-track-cli
+  for pair in "x86_64-pc-windows-msvc:x86_64" "aarch64-pc-windows-msvc:arm64"; do
+    local win_target="${pair%%:*}"
+    local win_arch="${pair##*:}"
+    docker run --rm \
+      -v "$ROOT_DIR":/workspace \
+      -v citetrack-cargo-reg:/usr/local/cargo/registry \
+      -v citetrack-xwin-cache:/root/.cache/cargo-xwin \
+      citetrack-win-cross \
+      cargo xwin build --release --target "$win_target" -p cite-track-cli
 
-  local win_dir="citetrack-${VERSION}-windows-x86_64-cli"
-  mkdir -p "$STAGE_ROOT/$win_dir"
-  cp target/x86_64-pc-windows-msvc/release/citetrack.exe "$STAGE_ROOT/$win_dir/citetrack.exe"
-  cp README.md "$STAGE_ROOT/$win_dir/README.md"
-  cat > "$STAGE_ROOT/$win_dir/install.ps1" <<'EOF'
-$ErrorActionPreference = "Stop"
-$Dest = Join-Path $env:LOCALAPPDATA "Programs\CiteTrack"
-New-Item -ItemType Directory -Force -Path $Dest | Out-Null
-Copy-Item -Force (Join-Path $PSScriptRoot "citetrack.exe") (Join-Path $Dest "citetrack.exe")
-$UserPath = [Environment]::GetEnvironmentVariable("Path", "User")
-if ($UserPath -notlike "*$Dest*") {
-    [Environment]::SetEnvironmentVariable("Path", "$UserPath;$Dest", "User")
-}
-Write-Host "Installed citetrack.exe to $Dest (restart PowerShell or run '$Dest\citetrack.exe studio')"
-EOF
-  (cd "$STAGE_ROOT" && zip -q -r "$OUT_DIR/${win_dir}.zip" "$win_dir")
+    local win_dir="citetrack-${VERSION}-windows-${win_arch}-cli"
+    mkdir -p "$STAGE_ROOT/$win_dir"
+    cp "target/${win_target}/release/citetrack.exe" "$STAGE_ROOT/$win_dir/citetrack.exe"
+    cp README.md "$STAGE_ROOT/$win_dir/README.md"
+    write_windows_install_ps1 "$STAGE_ROOT/$win_dir/install.ps1"
+    (cd "$STAGE_ROOT" && zip -q -r "$OUT_DIR/${win_dir}.zip" "$win_dir")
+  done
 }
 
 case "$HOST_OS" in

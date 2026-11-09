@@ -147,11 +147,15 @@ pub async fn enrich_paper_via_s2(
                         .as_ref()
                         .and_then(|ext| ext.get("DOI"))
                         .and_then(|d| d.as_str())
-                        .map(|doi| format!("https://doi.org/{doi}"))
+                        .and_then(crate::providers::normalize_doi_or_http_url)
                         .or_else(|| {
                             cp.paper_id
                                 .as_ref()
-                                .map(|id| format!("https://www.semanticscholar.org/paper/{id}"))
+                                .and_then(|id| {
+                                    crate::providers::normalize_doi_or_http_url(&format!(
+                                        "https://www.semanticscholar.org/paper/{id}"
+                                    ))
+                                })
                         });
 
                     let normalized_intents: Vec<String> = edge

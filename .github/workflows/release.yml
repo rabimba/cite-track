@@ -73,15 +73,17 @@ jobs:
             dist/releases/*.tar.gz
 
   package-windows:
-    name: Package Windows 11 (NSIS -setup.exe + .msi + .zip)
+    name: Package Windows 11 x64 & ARM64 (NSIS -setup.exe + .msi + .zip)
     runs-on: windows-2022
     steps:
       - uses: actions/checkout@v4
       - uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: x86_64-pc-windows-msvc,aarch64-pc-windows-msvc
       - uses: actions/setup-node@v4
         with:
           node-version: 22
-      - name: Build Windows 11 Redistributables
+      - name: Build Windows 11 x64 & ARM64 Redistributables
         shell: bash
         run: |
           npm ci
@@ -89,7 +91,7 @@ jobs:
           if [[ "$GITHUB_EVENT_NAME" == "workflow_dispatch" ]]; then
             VER="${{ inputs.version }}"
           fi
-          ./scripts/package-release.sh --version "$VER"
+          ./scripts/package-release.sh --version "$VER" --with-windows-arm64
       - uses: actions/upload-artifact@v4
         with:
           name: packages-windows

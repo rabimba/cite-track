@@ -130,6 +130,27 @@ enum Commands {
     },
 }
 
+fn resolve_default_ui_dir(explicit: Option<PathBuf>) -> Option<PathBuf> {
+    if let Some(dir) = explicit {
+        return Some(dir);
+    }
+    if let Ok(exe) = std::env::current_exe() {
+        if let Some(exe_dir) = exe.parent() {
+            for rel in ["ui", "../share/citetrack/ui", "../../ui/dist", "../../../ui/dist"] {
+                let cand = exe_dir.join(rel);
+                if cand.join("index.html").is_file() {
+                    return Some(cand);
+                }
+            }
+        }
+    }
+    let cwd_dist = PathBuf::from("ui/dist");
+    if cwd_dist.join("index.html").is_file() {
+        return Some(cwd_dist);
+    }
+    None
+}
+
 #[tokio::main]
 async fn main() -> Result<()> {
     fn serve_studio_default_port() -> u16 {
@@ -160,7 +181,7 @@ async fn main() -> Result<()> {
                 println!("CiteTrack Studio server listening on http://{addr}");
                 axum::serve(
                     listener,
-                    studio_server::build_studio_api_router(svc, None),
+                    studio_server::build_studio_api_router(svc, resolve_default_ui_dir(None)),
                 )
                 .await?;
             } else {
@@ -181,7 +202,7 @@ async fn main() -> Result<()> {
             println!("CiteTrack Studio server listening on http://{addr}");
             axum::serve(
                 listener,
-                studio_server::build_studio_api_router(svc, ui_dir),
+                studio_server::build_studio_api_router(svc, resolve_default_ui_dir(ui_dir)),
             )
             .await?;
         }

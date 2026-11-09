@@ -277,7 +277,7 @@ impl CiteTrackService {
             .filter(|p| p.recent_delta > 0)
             .cloned()
             .collect();
-        recently_cited_papers.sort_by(|a, b| b.recent_delta.cmp(&a.recent_delta));
+        recently_cited_papers.sort_by_key(|a| std::cmp::Reverse(a.recent_delta));
 
         let recent_citing_works = self.db.list_citing_works_for_profile(&active.id)?;
         let notable_events = self.db.list_notable_events(&active.id, 25)?;
@@ -553,8 +553,11 @@ mod tests {
         let db = Database::open_in_memory().unwrap();
         db.upsert_profile(&stub_profile("u1")).unwrap();
         let p = stub_paper("u1:p1", "u1", "Enrichment Survivor Paper", 60);
-        db.record_snapshot_and_papers(&stub_snapshot("u1", "2026-11-01", 60, &[]), &[p.clone()])
-            .unwrap();
+        db.record_snapshot_and_papers(
+            &stub_snapshot("u1", "2026-11-01", 60, &[]),
+            std::slice::from_ref(&p),
+        )
+        .unwrap();
         db.update_paper_enrichment("u1:p1", None, None, None, &[], 50, 10, 3)
             .unwrap();
 
@@ -580,8 +583,11 @@ mod tests {
         let db = Database::open_in_memory().unwrap();
         db.upsert_profile(&stub_profile("u1")).unwrap();
         let a = stub_paper("u1:a", "u1", "Existing Older Paper Title", 40);
-        db.record_snapshot_and_papers(&stub_snapshot("u1", "2026-10-01", 40, &[]), &[a.clone()])
-            .unwrap();
+        db.record_snapshot_and_papers(
+            &stub_snapshot("u1", "2026-10-01", 40, &[]),
+            std::slice::from_ref(&a),
+        )
+        .unwrap();
         let b = stub_paper("u1:b", "u1", "Brand New Paper Title Here", 12);
         db.record_snapshot_and_papers(&stub_snapshot("u1", "2026-11-08", 52, &[]), &[a, b])
             .unwrap();
@@ -1465,5 +1471,88 @@ mod tests {
         assert_eq!(snap.yearly_counts.get("2025"), Some(&40));
         assert_eq!(dash.all_papers[0].citation_count, 77); // stripped '*' cleanly!
         assert!(!dash.recent_citing_works.is_empty());
+    }
+
+    #[tokio::test]
+    async fn polite_pool_email_persists_and_forwards_mailto_to_openalex() {
+        let mock = MockServer::start().await;
+
+        Mock::given(method("GET"))
+            .and(path("/citations"))
+            .respond_with(ResponseTemplate::new(200).set_body_string(DAY1_HTML))
+            .mount(&mock)
+            .await;
+
+        Mock::given(method("GET"))
+            .and(path("/works"))
+            .and(query_param("mailto", "ada@analytical.org"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
+                "results": [{
+                    "id": "https://openalex.org/W1001",
+                    "title": "Agentic Security in Large Language Models",
+                    "doi": "10.1109/SP.2024.01",
+                    "publication_year": 2024,
+                    "topics": [{"display_name": "Agentic AI Security", "score": 0.95}]
+                }]
+            })))
+            .expect(1..)
+            .mount(&mock)
+            .await;
+
+        Mock::given(method("GET"))
+            .and(path("/paper/search"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
+                "data": []
+            })))
+            .mount(&mock)
+            .await;
+
+        let endpoints = ProviderEndpoints {
+            scholar_base_url: mock.uri(),
+            openalex_base_url: mock.uri(),
+            s2_base_url: mock.uri(),
+            polite_pool_email: Some("default-pool@citetrack.org".to_string()),
+        };
+        let svc = CiteTrackService::in_memory(endpoints).unwrap();
+        let mut settings = svc.db().get_settings().unwrap();
+        assert_eq!(settings.polite_pool_email, None);
+        settings.polite_pool_email = Some("  ada@analytical.org  ".to_string());
+        svc.update_settings(&settings).unwrap();
+
+        let loaded = svc.db().get_settings().unwrap();
+        assert_eq!(
+            loaded.polite_pool_email.as_deref(),
+            Some("  ada@analytical.org  ")
+        );
+
+        svc.add_profiles_input("ADA01").unwrap();
+        let rep = svc.sync_all(Some("2026-10-15")).await.unwrap();
+        assert_eq!(rep.synced_profiles, 1);
+
+        let dash = svc.get_dashboard_state(Some("ADA01"), None).unwrap();
+        assert_eq!(
+            dash.all_papers[0].doi.as_deref(),
+            Some("https://doi.org/10.1109/SP.2024.01")
+        );
+    }
+
+    #[test]
+    fn normalizes_doi_and_rejects_unsafe_url_schemes() {
+        use crate::providers::normalize_doi_or_http_url;
+        assert_eq!(
+            normalize_doi_or_http_url("10.1145/1234.5678").as_deref(),
+            Some("https://doi.org/10.1145/1234.5678")
+        );
+        assert_eq!(
+            normalize_doi_or_http_url("DOI:10.1038/nature12373").as_deref(),
+            Some("https://doi.org/10.1038/nature12373")
+        );
+        assert_eq!(
+            normalize_doi_or_http_url("https://openalex.org/W123").as_deref(),
+            Some("https://openalex.org/W123")
+        );
+        assert_eq!(normalize_doi_or_http_url("javascript:alert(1)"), None);
+        assert_eq!(normalize_doi_or_http_url("file:///C:/Windows/win.ini"), None);
+        assert_eq!(normalize_doi_or_http_url("https://evil.com/a b"), None);
     }
 }

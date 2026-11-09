@@ -273,15 +273,47 @@ async fn get_adaptive_card(
     Ok(Json(build_win11_adaptive_card(&snap, q.size)))
 }
 
+fn resolve_desktop_autostart_binary() -> Option<PathBuf> {
+    let exe = std::env::current_exe().ok()?;
+    let stem = exe.file_stem().and_then(|s| s.to_str()).unwrap_or_default();
+    if stem.eq_ignore_ascii_case("cite-track") {
+        return Some(exe);
+    }
+    let sibling_name = if cfg!(target_os = "windows") {
+        "cite-track.exe"
+    } else {
+        "cite-track"
+    };
+    if let Some(sibling) = exe.parent().map(|p| p.join(sibling_name)) {
+        if sibling.is_file() {
+            return Some(sibling);
+        }
+    }
+    let has_hermetic_override = std::env::var("CITETRACK_AUTOSTART_DIR")
+        .ok()
+        .map(|s| !s.trim().is_empty())
+        .unwrap_or(false);
+    if has_hermetic_override {
+        Some(exe)
+    } else {
+        None
+    }
+}
+
 async fn save_settings(
     State(st): State<StudioApiState>,
     Json(settings): Json<AppSettings>,
 ) -> Result<impl IntoResponse, (StatusCode, String)> {
     st.service.update_settings(&settings).map_err(internal_err)?;
-    if let Ok(exe) = std::env::current_exe() {
+    if let Some(target_exe) = resolve_desktop_autostart_binary() {
         let _ = cite_track_os::configure_launch_at_login(
             settings.launch_at_login,
-            &exe.to_string_lossy(),
+            &target_exe.to_string_lossy(),
+        );
+    } else if settings.launch_at_login {
+        tracing::warn!(
+            "launch-at-login enabled in CLI Studio server without adjacent desktop binary; \
+             setting saved to SQLite without registering CLI server as an OS login item"
         );
     }
     if let Ok(wsnap) = st.service.refresh_widget_snapshot_disk() {
@@ -330,6 +362,24 @@ async fn export_tenure(
     ))
 }
 
+fn is_safe_ui_relative_path(rel: &str) -> bool {
+    if rel.is_empty() {
+        return true;
+    }
+    if rel.contains('\\') || rel.contains(':') || rel.contains('\0') {
+        return false;
+    }
+    if rel
+        .split('/')
+        .any(|seg| seg.is_empty() || seg == "." || seg == ".." || seg.contains(".."))
+    {
+        return false;
+    }
+    std::path::Path::new(rel)
+        .components()
+        .all(|c| matches!(c, std::path::Component::Normal(_)))
+}
+
 async fn serve_ui_fallback(
     State(st): State<StudioApiState>,
     uri: axum::http::Uri,
@@ -348,9 +398,9 @@ async fn serve_ui_fallback(
         return (StatusCode::NOT_FOUND, "UI dist not configured").into_response();
     };
     let rel = uri.path().trim_start_matches('/');
-    // Reject traversal outright: any `..` path segment (raw or percent-decoded)
-    // never resolves inside ui_dist.
-    if rel.split('/').any(|seg| seg == ".." || seg.contains("..")) {
+    // Reject traversal, Windows drive prefixes (`C:`), backslashes, and any
+    // non-normal path component before touching the filesystem.
+    if !is_safe_ui_relative_path(rel) {
         return (StatusCode::NOT_FOUND, "Not found").into_response();
     }
     let candidate = if rel.is_empty() {
@@ -651,5 +701,17 @@ mod tests {
         let dir = test_ui_dist();
         assert!(dir.join("index.html").is_file());
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn rejects_windows_drive_letters_and_backslashes_in_ui_paths() {
+        assert!(super::is_safe_ui_relative_path(""));
+        assert!(super::is_safe_ui_relative_path("assets/index-123.js"));
+        assert!(!super::is_safe_ui_relative_path("C:/Windows/win.ini"));
+        assert!(!super::is_safe_ui_relative_path("C:\\Windows\\win.ini"));
+        assert!(!super::is_safe_ui_relative_path("assets\\index.js"));
+        assert!(!super::is_safe_ui_relative_path("../Cargo.toml"));
+        assert!(!super::is_safe_ui_relative_path("assets/../../Cargo.toml"));
+        assert!(!super::is_safe_ui_relative_path("./index.html"));
     }
 }

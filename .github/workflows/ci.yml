@@ -56,17 +56,25 @@ jobs:
           cargo build --release -p cite-track-desktop -p cite-track-cli
 
   windows-native-e2e:
-    name: Windows 11 Native (Win32 Acrylic/Mica + Tray + Adaptive Cards v1.6)
+    name: Windows 11 Native x64 & ARM64 (Win32 Acrylic/Mica + Tray + Adaptive Cards v1.6)
     runs-on: windows-2022
     steps:
       - uses: actions/checkout@v4
       - uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: x86_64-pc-windows-msvc,aarch64-pc-windows-msvc
       - uses: actions/setup-node@v4
         with:
           node-version: 22
-      - name: Build UI, Test Core/Adaptive Cards & Build Windows .exe
+      - name: Build UI, Test Workspace & Build Windows x64 + ARM64 .exe
         run: |
           npm ci
+          npm run typecheck
           npm run ui:build
-          cargo test -p cite-track-core -p cite-track-os -p cite-track-cli
-          cargo build --release -p cite-track-desktop -p cite-track-cli
+          cargo test --workspace
+          cargo build --release --target x86_64-pc-windows-msvc -p cite-track-desktop -p cite-track-cli
+          cargo build --release --target aarch64-pc-windows-msvc -p cite-track-desktop -p cite-track-cli
+      - name: Run Playwright E2E on Windows
+        run: |
+          npx playwright install chromium
+          npx playwright test

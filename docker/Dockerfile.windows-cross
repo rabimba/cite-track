@@ -6,7 +6,7 @@ RUN dpkg --add-architecture amd64 && \
       clang lld llvm curl ca-certificates wine wine64 fonts-dejavu-core procps && \
     rm -rf /var/lib/apt/lists/*
 
-RUN rustup target add x86_64-pc-windows-msvc && \
+RUN rustup target add x86_64-pc-windows-msvc aarch64-pc-windows-msvc && \
     cargo install --locked cargo-xwin
 
 WORKDIR /workspace

@@ -184,6 +184,15 @@ pub async fn sync_profile_with_date(
 
     // Hybrid Enrichment via OpenAlex & Semantic Scholar (top 15 papers or newly cited papers)
     if settings.enable_enrichment {
+        let mut effective_endpoints = endpoints.clone();
+        if let Some(email) = settings
+            .polite_pool_email
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        {
+            effective_endpoints.polite_pool_email = Some(email.to_string());
+        }
         let current_papers = db.list_papers(profile_id)?;
         for paper in current_papers.into_iter().take(15) {
             let needs_enrichment = paper.openalex_work_id.is_none() || paper.recent_delta > 0;
@@ -197,9 +206,13 @@ pub async fn sync_profile_with_date(
             let mut s2_id = paper.s2_paper_id.clone();
             let mut influential = paper.influential_citations;
 
-            if let Ok(Some(oa)) =
-                enrich_paper_via_openalex(client, endpoints, &paper, &fetched_profile.display_name)
-                    .await
+            if let Ok(Some(oa)) = enrich_paper_via_openalex(
+                client,
+                &effective_endpoints,
+                &paper,
+                &fetched_profile.display_name,
+            )
+            .await
             {
                 oa_id = Some(oa.openalex_work_id);
                 if oa.doi.is_some() {

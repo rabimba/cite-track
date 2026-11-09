@@ -73,13 +73,16 @@ pub mod imp {
     }
 
     pub fn set_macos_launch_agent(enable: bool, binary_path: &str) -> std::io::Result<()> {
-        let Some(home) = dirs::home_dir() else {
-            return Ok(());
+        let plist_path = if let Some(override_dir) = crate::autostart_override_dir() {
+            override_dir.join("org.citetrack.app.plist")
+        } else {
+            let Some(home) = dirs::home_dir() else {
+                return Ok(());
+            };
+            home.join("Library")
+                .join("LaunchAgents")
+                .join("org.citetrack.app.plist")
         };
-        let plist_path = home
-            .join("Library")
-            .join("LaunchAgents")
-            .join("org.citetrack.app.plist");
         if enable {
             if let Some(parent) = plist_path.parent() {
                 std::fs::create_dir_all(parent)?;

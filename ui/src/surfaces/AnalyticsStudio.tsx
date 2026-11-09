@@ -711,14 +711,24 @@ export const AnalyticsStudio: React.FC<{
                           {cw.cited_paper_title && (
                             <div style={{ fontSize: 11.5, color: 'var(--fg-muted)' }}>
                               Cites: <em>{cw.cited_paper_title}</em>
-                              {cw.doi_or_url && (
-                                <>
-                                  {' · '}
-                                  <a href={cw.doi_or_url} target="_blank" rel="noreferrer" style={{ color: 'var(--accent)' }}>
-                                    Open Source ↗
-                                  </a>
-                                </>
-                              )}
+                              {cw.doi_or_url &&
+                                (cw.doi_or_url.startsWith('https://') || cw.doi_or_url.startsWith('http://')) && (
+                                  <>
+                                    {' · '}
+                                    <a
+                                      href={cw.doi_or_url}
+                                      target="_blank"
+                                      rel="noreferrer"
+                                      style={{ color: 'var(--accent)' }}
+                                      onClick={(e) => {
+                                        e.preventDefault();
+                                        void openExternalUrl(cw.doi_or_url!);
+                                      }}
+                                    >
+                                      Open Source ↗
+                                    </a>
+                                  </>
+                                )}
                             </div>
                           )}
                         </div>

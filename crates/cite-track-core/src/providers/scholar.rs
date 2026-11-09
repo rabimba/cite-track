@@ -246,7 +246,7 @@ pub fn parse_scholar_profile_html(
     }
 
     if years.len() == bar_vals.len() && !years.is_empty() {
-        for (y, v) in years.into_iter().zip(bar_vals.into_iter()) {
+        for (y, v) in years.into_iter().zip(bar_vals) {
             yearly_counts.insert(y, v);
         }
     } else if !years.is_empty() {
@@ -277,7 +277,7 @@ pub fn parse_scholar_profile_html(
                 .select(&bar_val_sel)
                 .filter_map(|v| v.text().collect::<String>().trim().parse::<i64>().ok())
                 .collect();
-            for (y, v) in years.into_iter().zip(direct_vals.into_iter()) {
+            for (y, v) in years.into_iter().zip(direct_vals) {
                 yearly_counts.insert(y, v);
             }
         }

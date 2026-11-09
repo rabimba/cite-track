@@ -229,8 +229,36 @@ async fn cmd_save_settings(
         .map_err(|e| format!("save settings task failed: {e}"))?
         .map_err(|e| e.to_string())?;
     configure_launch_at_login_for_current_exe(settings.launch_at_login);
+    apply_desktop_widget_pinning(&app, settings.widget_locked_click_through);
     refresh_tray_and_bridges(&app, &service.service);
     Ok(settings)
+}
+
+fn is_desktop_app_executable(exe: &std::path::Path) -> bool {
+    exe.file_stem()
+        .and_then(|n| n.to_str())
+        .map(|s| s.eq_ignore_ascii_case("cite-track"))
+        .unwrap_or(false)
+}
+
+fn apply_desktop_widget_pinning(app: &AppHandle, click_through: bool) {
+    #[cfg(target_os = "windows")]
+    if let Some(wid) = app.get_webview_window("widget") {
+        if let Ok(hwnd) = wid.hwnd() {
+            cite_track_os::windows::imp::pin_hwnd_to_desktop_wallpaper(
+                hwnd.0 as isize,
+                click_through,
+            );
+        }
+    }
+    #[cfg(target_os = "macos")]
+    if let Some(wid) = app.get_webview_window("widget") {
+        if let Ok(ns_win) = wid.ns_window() {
+            cite_track_os::macos::imp::pin_nswindow_to_desktop(ns_win as usize, click_through);
+        }
+    }
+    #[cfg(target_os = "linux")]
+    let _ = (app, click_through);
 }
 
 /// Registers launch-at-login for the *desktop app* binary only. When this
@@ -242,12 +270,7 @@ fn configure_launch_at_login_for_current_exe(enable: bool) {
         tracing::warn!("launch-at-login: could not resolve current executable path");
         return;
     };
-    let exe_name = exe
-        .file_name()
-        .and_then(|n| n.to_str())
-        .unwrap_or_default();
-    let is_desktop_app = exe_name == "cite-track";
-    if !is_desktop_app {
+    if !is_desktop_app_executable(&exe) {
         if enable {
             tracing::warn!(
                 "launch-at-login requested outside the desktop app binary ({}); \
@@ -451,15 +474,10 @@ fn open_external_url(url: &str) -> Result<(), String> {
     }
     #[cfg(target_os = "windows")]
     {
-        // NOTE: validated http/https URLs only. `cmd /C start` is still used for
-        // maximum compatibility with default browser associations, but the URL
-        // passed as the final argument has been scheme-validated and contains no
-        // shell metacharacter path to command injection that matters (the empty
-        // title argument "" protects against leading-quote URL mangling).
-        std::process::Command::new("cmd")
-            .args(["/C", "start", "", url])
-            .spawn()
-            .map_err(|e| format!("failed to open url: {e}"))?;
+        // Open validated http/https URLs directly via Win32 ShellExecuteW instead of
+        // `cmd /C start`, preventing `&`/`|`/`%` shell metacharacter command injection,
+        // multi-parameter Scholar URL truncation, and console window flashes.
+        cite_track_os::windows::imp::open_url_windows(url.trim())?;
     }
     #[cfg(target_os = "linux")]
     {
@@ -569,6 +587,12 @@ fn toggle_desktop_widget_surface(app: &AppHandle) {
             let _ = win.hide();
         } else {
             let _ = win.show();
+            let click_through = app
+                .try_state::<AppState>()
+                .and_then(|st| st.service.db().get_settings().ok())
+                .map(|s| s.widget_locked_click_through)
+                .unwrap_or(false);
+            apply_desktop_widget_pinning(app, click_through);
         }
     }
 }
@@ -953,6 +977,12 @@ pub fn run_desktop(start_in_background: bool) {
         })
         .setup(move |app| {
             let handle = app.handle().clone();
+            #[cfg(any(target_os = "windows", target_os = "macos"))]
+            let initial_click_through = service
+                .db()
+                .get_settings()
+                .map(|s| s.widget_locked_click_through)
+                .unwrap_or(false);
 
             // Configure OS-native window materials & wallpaper pinning
             #[cfg(target_os = "windows")]
@@ -984,7 +1014,7 @@ pub fn run_desktop(start_in_background: bool) {
                         );
                         cite_track_os::windows::imp::pin_hwnd_to_desktop_wallpaper(
                             hwnd.0 as isize,
-                            false,
+                            initial_click_through,
                         );
                     }
                 }
@@ -994,7 +1024,10 @@ pub fn run_desktop(start_in_background: bool) {
             {
                 if let Some(wid) = app.get_webview_window("widget") {
                     if let Ok(ns_win) = wid.ns_window() {
-                        cite_track_os::macos::imp::pin_nswindow_to_desktop(ns_win as usize, false);
+                        cite_track_os::macos::imp::pin_nswindow_to_desktop(
+                            ns_win as usize,
+                            initial_click_through,
+                        );
                     }
                 }
                 if start_in_background && !is_e2e_all_windows {
@@ -1364,6 +1397,22 @@ mod tests {
         assert!(snapshot_signature_changed(&changed));
         // Back to the previous value: change again (relative to last seen).
         assert!(snapshot_signature_changed(&snap));
+    }
+
+    #[test]
+    fn recognizes_desktop_app_binary_across_platforms() {
+        use std::path::Path;
+        assert!(is_desktop_app_executable(Path::new("/usr/bin/cite-track")));
+        assert!(is_desktop_app_executable(Path::new(
+            r"C:\Program Files\CiteTrack\cite-track.exe"
+        )));
+        assert!(is_desktop_app_executable(Path::new(
+            r"C:\Program Files\CiteTrack\Cite-Track.EXE"
+        )));
+        assert!(!is_desktop_app_executable(Path::new("/usr/bin/citetrack")));
+        assert!(!is_desktop_app_executable(Path::new(
+            r"C:\Program Files\CiteTrack\citetrack.exe"
+        )));
     }
 
     fn sample_snapshot_for_tests() -> cite_track_core::models::WidgetSnapshot {

@@ -8,6 +8,8 @@
     "ui:dev": "vite --config ui/vite.config.ts",
     "typecheck": "tsc --noEmit -p ui/tsconfig.json",
     "package": "./scripts/package-release.sh",
+    "win:verify": "powershell -NoProfile -ExecutionPolicy Bypass -File scripts/windows-build.ps1 -IncludeArm64",
+    "win:package": "powershell -NoProfile -ExecutionPolicy Bypass -File scripts/windows-build.ps1 -IncludeArm64 -Package",
     "test:e2e": "playwright test"
   },
   "dependencies": {

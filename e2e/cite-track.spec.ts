@@ -30,7 +30,10 @@ test.describe.serial('CiteTrack Comprehensive Multi-OS E2E Suite', () => {
     tempDataDir = fs.mkdtempSync(path.join(os.tmpdir(), 'citetrack-pw-'));
     fs.mkdirSync('test-results/visual', { recursive: true });
 
-    const binPath = path.resolve('target/debug/citetrack');
+    const exeName = process.platform === 'win32' ? 'citetrack.exe' : 'citetrack';
+    const binPath = process.env.CITETRACK_BIN
+      ? path.resolve(process.env.CITETRACK_BIN)
+      : path.resolve('target/debug', exeName);
     const uiDist = path.resolve('ui/dist');
 
     mockProc = spawn(binPath, ['serve-mock', '--port', String(MOCK_PORT)], {
@@ -45,6 +48,7 @@ test.describe.serial('CiteTrack Comprehensive Multi-OS E2E Suite', () => {
         env: {
           ...process.env,
           CITETRACK_DATA_DIR: tempDataDir,
+          CITETRACK_AUTOSTART_DIR: path.join(tempDataDir, 'autostart'),
           CITETRACK_SCHOLAR_BASE_URL: `http://127.0.0.1:${MOCK_PORT}`,
           CITETRACK_OPENALEX_BASE_URL: `http://127.0.0.1:${MOCK_PORT}`,
           CITETRACK_S2_BASE_URL: `http://127.0.0.1:${MOCK_PORT}`,
@@ -72,7 +76,7 @@ test.describe.serial('CiteTrack Comprehensive Multi-OS E2E Suite', () => {
     await shutdown(mockProc);
     await shutdown(studioProc);
     if (tempDataDir) {
-      fs.rmSync(tempDataDir, { recursive: true, force: true });
+      fs.rmSync(tempDataDir, { recursive: true, force: true, maxRetries: 5, retryDelay: 150 });
     }
   });
 
@@ -297,28 +301,37 @@ test.describe.serial('CiteTrack Comprehensive Multi-OS E2E Suite', () => {
     await expect(page.getByTestId('menubar-preview-label')).toHaveText('1,436 +8');
 
     // Toggle Launch at Login & assert the OS-native autostart entry was written!
-    // The Rust backend writes an XDG .desktop file on Linux and a LaunchAgent
-    // plist on macOS, so the on-disk assertion is host-OS dependent.
+    // CITETRACK_AUTOSTART_DIR isolates autostart manifests inside tempDataDir so
+    // Linux, macOS, and Windows (x64 & ARM64) never mutate real host login items.
     await page.getByTestId('launch-at-login-checkbox').click();
     await expect(page.getByTestId('launch-at-login-checkbox')).toBeChecked();
     const hostOs = (await (await fetch(`http://127.0.0.1:${STUDIO_PORT}/api/host-platform`)).json())
       .os as string;
+    const autostartDir = path.join(tempDataDir, 'autostart');
+    let autostartFile = '';
     if (hostOs === 'linux') {
-      const desktopFile = path.join(tempDataDir, 'autostart', 'org.citetrack.App.desktop');
-      await expect.poll(() => fs.existsSync(desktopFile)).toBeTruthy();
-      expect(fs.readFileSync(desktopFile, 'utf8')).toContain('X-GNOME-Autostart-enabled=true');
+      autostartFile = path.join(autostartDir, 'org.citetrack.App.desktop');
+      await expect.poll(() => fs.existsSync(autostartFile)).toBeTruthy();
+      expect(fs.readFileSync(autostartFile, 'utf8')).toContain('X-GNOME-Autostart-enabled=true');
     } else if (hostOs === 'macos') {
-      const launchAgent = path.join(
-        os.homedir(),
-        'Library',
-        'LaunchAgents',
-        'org.citetrack.app.plist',
-      );
-      await expect.poll(() => fs.existsSync(launchAgent)).toBeTruthy();
-      // Restore pre-test state: turn it back off and verify the agent is removed.
+      autostartFile = path.join(autostartDir, 'org.citetrack.app.plist');
+      await expect.poll(() => fs.existsSync(autostartFile)).toBeTruthy();
+      expect(fs.readFileSync(autostartFile, 'utf8')).toContain('<key>RunAtLoad</key>');
+    } else if (hostOs === 'windows') {
+      autostartFile = path.join(autostartDir, 'CiteTrack.run.json');
+      await expect.poll(() => fs.existsSync(autostartFile)).toBeTruthy();
+      const regPayload = JSON.parse(fs.readFileSync(autostartFile, 'utf8')) as {
+        key: string;
+        name: string;
+        command: string;
+      };
+      expect(regPayload.name).toBe('CiteTrack');
+      expect(regPayload.command).toContain('--background');
+    }
+    if (autostartFile) {
       await page.getByTestId('launch-at-login-checkbox').click();
       await expect(page.getByTestId('launch-at-login-checkbox')).not.toBeChecked();
-      await expect.poll(() => !fs.existsSync(launchAgent)).toBeTruthy();
+      await expect.poll(() => !fs.existsSync(autostartFile)).toBeTruthy();
     }
 
     // Export full JSON bundle, delete GRACE02 profile, verify removal, then Merge-Import JSON to restore GRACE02!

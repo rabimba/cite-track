@@ -2,6 +2,7 @@
 name = "cite-track-cli"
 version.workspace = true
 edition.workspace = true
+rust-version.workspace = true
 license.workspace = true
 
 [[bin]]
@@ -19,7 +20,6 @@ tokio.workspace = true
 tracing.workspace = true
 tracing-subscriber.workspace = true
 axum = "0.7"
-tower-http = { version = "0.6", features = ["cors"] }
 
 [dev-dependencies]
 http-body-util = "0.1"

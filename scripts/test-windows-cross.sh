@@ -16,9 +16,12 @@ docker run --rm \
   bash -c '
     set -euo pipefail
     cargo xwin build --target x86_64-pc-windows-msvc -p cite-track-core -p cite-track-os -p cite-track-cli
+    cargo xwin build --target aarch64-pc-windows-msvc -p cite-track-core -p cite-track-os -p cite-track-cli
     WIN_EXE="target/x86_64-pc-windows-msvc/debug/citetrack.exe"
-    ls -lh "$WIN_EXE"
-    file "$WIN_EXE" || true
+    WIN_ARM64_EXE="target/aarch64-pc-windows-msvc/debug/citetrack.exe"
+    ls -lh "$WIN_EXE" "$WIN_ARM64_EXE"
+    file "$WIN_EXE" "$WIN_ARM64_EXE" || true
+    test -s "$WIN_ARM64_EXE"
 
     export WINEDEBUG=-all
     WINE_BIN="$(command -v wine64 || command -v wine || echo /usr/lib/wine/wine64)"

@@ -1,4 +1,4 @@
-.PHONY: all build package package-all install-local test test-core test-e2e-linux test-e2e-tauri test-windows-cross test-playwright test-e2e-live test-e2e-all check-macos clean
+.PHONY: all build package package-all install-local test test-core test-e2e-linux test-e2e-tauri test-windows-cross test-playwright test-e2e-live test-e2e-all check-macos check-windows-arm64 clean
 
 all: build test
 
@@ -22,6 +22,10 @@ test-core:
 check-macos:
 	rustup target add aarch64-apple-darwin
 	CC_aarch64_apple_darwin=true AR_aarch64_apple_darwin=true cargo check -p cite-track-core -p cite-track-os -p cite-track-cli --target aarch64-apple-darwin
+
+check-windows-arm64:
+	rustup target add aarch64-pc-windows-msvc
+	CC_aarch64_pc_windows_msvc=true AR_aarch64_pc_windows_msvc=true cargo check -p cite-track-core -p cite-track-os -p cite-track-cli --target aarch64-pc-windows-msvc
 
 test-e2e-linux:
 	./scripts/test-e2e-linux.sh

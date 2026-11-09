@@ -20,9 +20,10 @@ impl Default for ProviderEndpoints {
     }
 }
 
-#[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, Default, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(rename_all = "snake_case")]
 pub enum MenuBarFormat {
+    #[default]
     TotalAndDelta,
     TotalAndHIndex,
     TotalOnly,
@@ -30,24 +31,13 @@ pub enum MenuBarFormat {
     MinimalIconUntilChange,
 }
 
-impl Default for MenuBarFormat {
-    fn default() -> Self {
-        Self::TotalAndDelta
-    }
-}
-
-#[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, Default, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(rename_all = "snake_case")]
 pub enum WidgetPreset {
     MicroPill,
+    #[default]
     CompactCard,
     LabCard,
-}
-
-impl Default for WidgetPreset {
-    fn default() -> Self {
-        Self::CompactCard
-    }
 }
 
 #[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq)]
@@ -94,6 +84,8 @@ pub struct AppSettings {
     pub latex_metrics_path: Option<String>,
     pub enable_enrichment: bool,
     pub active_target_id: Option<String>, // profile_id or "group:<id>"
+    #[serde(default)]
+    pub polite_pool_email: Option<String>,
 }
 
 impl Default for AppSettings {
@@ -109,6 +101,7 @@ impl Default for AppSettings {
             latex_metrics_path: None,
             enable_enrichment: true,
             active_target_id: None,
+            polite_pool_email: None,
         }
     }
 }

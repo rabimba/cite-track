@@ -10,10 +10,11 @@ pub mod imp {
         RegCloseKey, RegCreateKeyW, RegDeleteValueW, RegSetValueExW, HKEY, HKEY_CURRENT_USER,
         REG_SZ,
     };
+    use windows_sys::Win32::UI::Shell::ShellExecuteW;
     use windows_sys::Win32::UI::WindowsAndMessaging::{
-        GetWindowLongPtrW, SetWindowLongPtrW, SetWindowPos, GWL_EXSTYLE, HWND_BOTTOM,
-        SWP_FRAMECHANGED, SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOSIZE, WS_EX_LAYERED, WS_EX_NOACTIVATE,
-        WS_EX_TOOLWINDOW, WS_EX_TRANSPARENT,
+        GetWindowLongPtrW, GetWindowRect, SetWindowLongPtrW, SetWindowPos, GWL_EXSTYLE,
+        HWND_BOTTOM, SWP_FRAMECHANGED, SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOSIZE, SW_SHOWNORMAL,
+        WS_EX_LAYERED, WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW, WS_EX_TRANSPARENT,
     };
 
     const DWMWA_USE_IMMERSIVE_DARK_MODE: u32 = 20;
@@ -65,15 +66,80 @@ pub mod imp {
                 desired &= !(WS_EX_TRANSPARENT as usize);
             }
             SetWindowLongPtrW(hwnd_ptr, GWL_EXSTYLE, desired as isize);
-            SetWindowPos(
-                hwnd_ptr,
-                HWND_BOTTOM,
-                0,
-                0,
-                0,
-                0,
-                SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE | SWP_FRAMECHANGED,
-            );
+
+            // Place newly realized (0, 0) desktop widgets gracefully in the top-right desktop work area
+            let mut rect = RECT {
+                left: 0,
+                top: 0,
+                right: 0,
+                bottom: 0,
+            };
+            let has_rect = GetWindowRect(hwnd_ptr, &mut rect) != 0;
+            let width = rect.right - rect.left;
+            if has_rect && rect.left == 0 && rect.top == 0 && width > 40 {
+                let hmon = MonitorFromPoint(POINT { x: 0, y: 0 }, MONITOR_DEFAULTTONEAREST);
+                let mut mi = MONITORINFO {
+                    cbSize: std::mem::size_of::<MONITORINFO>() as u32,
+                    rcMonitor: RECT {
+                        left: 0,
+                        top: 0,
+                        right: 1920,
+                        bottom: 1080,
+                    },
+                    rcWork: RECT {
+                        left: 0,
+                        top: 0,
+                        right: 1920,
+                        bottom: 1032,
+                    },
+                    dwFlags: 0,
+                };
+                let _ = GetMonitorInfoW(hmon, &mut mi);
+                let target_x = (mi.rcWork.right - width - 32).max(mi.rcWork.left + 24);
+                let target_y = mi.rcWork.top + 40;
+                SetWindowPos(
+                    hwnd_ptr,
+                    HWND_BOTTOM,
+                    target_x,
+                    target_y,
+                    0,
+                    0,
+                    SWP_NOSIZE | SWP_NOACTIVATE | SWP_FRAMECHANGED,
+                );
+            } else {
+                SetWindowPos(
+                    hwnd_ptr,
+                    HWND_BOTTOM,
+                    0,
+                    0,
+                    0,
+                    0,
+                    SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE | SWP_FRAMECHANGED,
+                );
+            }
+        }
+    }
+
+    /// Opens a validated `http`/`https` URL via `ShellExecuteW` without spawning
+    /// `cmd.exe`, avoiding shell metacharacter (`&`, `|`, `<`, `>`, `%`) parsing
+    /// and console window flashes on both x64 and ARM64 Windows.
+    pub fn open_url_windows(url: &str) -> Result<(), String> {
+        unsafe {
+            let verb = wide_null("open");
+            let target = wide_null(url);
+            let ret = ShellExecuteW(
+                std::ptr::null_mut(),
+                verb.as_ptr(),
+                target.as_ptr(),
+                std::ptr::null(),
+                std::ptr::null(),
+                SW_SHOWNORMAL,
+            ) as isize;
+            if ret <= 32 {
+                Err(format!("ShellExecuteW failed with code {ret}"))
+            } else {
+                Ok(())
+            }
         }
     }
 
@@ -117,7 +183,40 @@ pub mod imp {
         }
     }
 
+    fn format_windows_run_command(exe_path: &str) -> String {
+        // Sanitize: embedded double quotes would terminate the quoted path early
+        // and let the rest of the string be interpreted as extra arguments.
+        let safe = exe_path.replace('"', "");
+        format!("\"{safe}\" --background")
+    }
+
+    #[doc(hidden)]
+    pub fn format_windows_run_command_for_test(exe_path: &str) -> String {
+        format_windows_run_command(exe_path)
+    }
+
     pub fn set_windows_launch_at_login(enable: bool, exe_path: &str) -> Result<(), String> {
+        let command = format_windows_run_command(exe_path);
+        if let Some(override_dir) = crate::autostart_override_dir() {
+            let manifest = override_dir.join("CiteTrack.run.json");
+            if enable {
+                std::fs::create_dir_all(&override_dir).map_err(|e| e.to_string())?;
+                let payload = serde_json::json!({
+                    "key": r"HKCU\Software\Microsoft\Windows\CurrentVersion\Run",
+                    "name": "CiteTrack",
+                    "command": command,
+                });
+                std::fs::write(
+                    &manifest,
+                    serde_json::to_vec_pretty(&payload).map_err(|e| e.to_string())?,
+                )
+                .map_err(|e| e.to_string())?;
+            } else if manifest.exists() {
+                let _ = std::fs::remove_file(&manifest);
+            }
+            return Ok(());
+        }
+
         unsafe {
             let subkey = wide_null("Software\\Microsoft\\Windows\\CurrentVersion\\Run");
             let value_name = wide_null("CiteTrack");
@@ -127,12 +226,7 @@ pub mod imp {
                 return Err(format!("RegCreateKeyW failed: {status}"));
             }
             let res = if enable {
-                // Sanitize: embedded double quotes would terminate the quoted
-                // path early and let the rest of the string be interpreted as
-                // extra command-line arguments. Windows paths cannot contain
-                // them anyway, so strip defensively.
-                let safe = exe_path.replace('"', "");
-                let quoted = wide_null(&format!("\"{safe}\" --background"));
+                let quoted = wide_null(&command);
                 let st = RegSetValueExW(
                     hkey,
                     value_name.as_ptr(),

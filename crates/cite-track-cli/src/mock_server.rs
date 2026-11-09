@@ -72,6 +72,7 @@ async fn scholar_citations(
     (StatusCode::OK, Html(html))
 }
 
+#[allow(clippy::too_many_arguments)]
 fn ada_html(
     total: i64,
     h_idx: i64,

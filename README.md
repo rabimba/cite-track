@@ -43,9 +43,10 @@ gnome-extensions install --force citetrack@citetrack.org.shell-extension.zip
 
 1. Open **`CiteTrack_0.1.0_macos.dmg`** and drag **CiteTrack.app** into `/Applications` (or run the one-line installer above to install both `CiteTrack.app` and `~/.local/bin/citetrack`).
 
-### Windows 11
+### Windows 11 (x64 & ARM64)
 
-1. Run **`CiteTrack_0.1.0_windows_x64-setup.exe`** (NSIS wizard) or **`CiteTrack_0.1.0_windows_x64.msi`** (MSI installer), or extract `citetrack-0.1.0-windows-x86_64.zip`.
+1. **Intel / AMD (x64)**: Run **`CiteTrack_0.1.0_windows_x64-setup.exe`** (NSIS wizard) or **`CiteTrack_0.1.0_windows_x64.msi`** (MSI installer), or extract `citetrack-0.1.0-windows-x86_64.zip`.
+2. **Snapdragon / Windows on ARM (ARM64)**: Run **`CiteTrack_0.1.0_windows_arm64-setup.exe`** (native `aarch64-pc-windows-msvc` NSIS wizard), or extract `citetrack-0.1.0-windows-arm64.zip`.
 
 ---
 
@@ -83,4 +84,7 @@ cargo build --workspace
 
 # 2. Run full 6-stage cross-OS verification suite (Rust + macOS target + GTK4/GNOME Xvfb + Tauri + Playwright + Windows Wine 10 + Live HTTPS)
 make test-e2e-all
+
+# 3. On Windows 11 (x64 or ARM64): build, test, and verify both x64 + ARM64 binaries & Playwright E2E
+npm run win:verify
 ```

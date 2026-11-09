@@ -188,14 +188,16 @@ pub mod imp {
     }
 
     pub fn set_linux_autostart(enable: bool, binary_path: &str) -> std::io::Result<()> {
-        // Always use the real per-user config dir for the autostart entry.
-        // CITETRACK_DATA_DIR only relocates *data*; honouring it here meant the
-        // .desktop file landed somewhere GNOME never scans, so autostart never
-        // worked whenever a data-dir override was active.
-        let Some(cfg) = dirs::config_dir() else {
-            return Ok(());
+        // Use CITETRACK_AUTOSTART_DIR when running hermetic tests; otherwise always
+        // use the real per-user XDG config dir so GNOME/KDE autostart scans it.
+        let desktop_file = if let Some(override_dir) = crate::autostart_override_dir() {
+            override_dir.join("org.citetrack.App.desktop")
+        } else {
+            let Some(cfg) = dirs::config_dir() else {
+                return Ok(());
+            };
+            cfg.join("autostart").join("org.citetrack.App.desktop")
         };
-        let desktop_file = cfg.join("autostart").join("org.citetrack.App.desktop");
         if enable {
             if let Some(parent) = desktop_file.parent() {
                 std::fs::create_dir_all(parent)?;

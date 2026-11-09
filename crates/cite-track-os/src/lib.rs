@@ -38,6 +38,14 @@ pub fn sync_all_os_widget_bridges(snapshot: &WidgetSnapshot) -> std::io::Result<
     Ok(())
 }
 
+pub(crate) fn autostart_override_dir() -> Option<std::path::PathBuf> {
+    std::env::var("CITETRACK_AUTOSTART_DIR")
+        .ok()
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty())
+        .map(std::path::PathBuf::from)
+}
+
 pub fn configure_launch_at_login(enable: bool, exe_path: &str) -> Result<(), String> {
     #[cfg(target_os = "linux")]
     {
@@ -170,5 +178,47 @@ mod tests {
         let escaped = crate::linux::imp::escape_desktop_exec_arg_for_test("/opt/a b/\"$app`\"");
         assert_eq!(escaped, "/opt/a b/\\\"\\$app\\`\\\"");
         assert!(!escaped.contains("\"$"));
+    }
+
+    #[cfg(target_os = "windows")]
+    #[test]
+    fn windows_run_command_strips_quotes_and_quotes_exe_path() {
+        let cmd = crate::windows::imp::format_windows_run_command_for_test(
+            r#"C:\Program Files\CiteTrack\"evil"\cite-track.exe"#,
+        );
+        assert_eq!(
+            cmd,
+            r#""C:\Program Files\CiteTrack\evil\cite-track.exe" --background"#
+        );
+    }
+
+    #[test]
+    fn autostart_override_dir_roundtrips_without_touching_host_os() {
+        let dir = std::env::temp_dir().join(format!(
+            "citetrack-autostart-test-{}",
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        std::env::set_var("CITETRACK_AUTOSTART_DIR", &dir);
+        crate::configure_launch_at_login(true, "/opt/citetrack/cite-track")
+            .expect("enable autostart");
+
+        let expected_file = if cfg!(target_os = "windows") {
+            dir.join("CiteTrack.run.json")
+        } else if cfg!(target_os = "macos") {
+            dir.join("org.citetrack.app.plist")
+        } else {
+            dir.join("org.citetrack.App.desktop")
+        };
+        assert!(expected_file.is_file());
+
+        crate::configure_launch_at_login(false, "/opt/citetrack/cite-track")
+            .expect("disable autostart");
+        assert!(!expected_file.exists());
+
+        std::env::remove_var("CITETRACK_AUTOSTART_DIR");
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

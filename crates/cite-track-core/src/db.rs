@@ -534,6 +534,7 @@ impl Database {
         Ok(snap_id)
     }
 
+    #[allow(clippy::too_many_arguments)]
     pub fn update_paper_enrichment(
         &self,
         paper_id: &str,

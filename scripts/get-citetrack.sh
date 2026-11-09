@@ -47,7 +47,11 @@ case "$OS" in
     echo "✅ Installed CiteTrack.app to /Applications and citetrack CLI to ~/.local/bin/citetrack!"
     ;;
   *)
-    echo "On Windows 11, download CiteTrack_${VERSION}_windows_x64-setup.exe from https://github.com/${REPO}/releases/latest"
+    WIN_ASSET="CiteTrack_${VERSION}_windows_x64-setup.exe"
+    if [[ "$ARCH" == "aarch64" || "$ARCH" == "arm64" || "$ARCH" == "ARM64" ]]; then
+      WIN_ASSET="CiteTrack_${VERSION}_windows_arm64-setup.exe"
+    fi
+    echo "On Windows 11 (${ARCH}), download ${WIN_ASSET} from https://github.com/${REPO}/releases/latest"
     exit 1
     ;;
 esac

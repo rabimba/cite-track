@@ -1,6 +1,6 @@
 use crate::error::Result;
 use crate::models::{CitingInstitution, CitingWork, Paper, PaperTopic, ProviderEndpoints};
-use crate::providers::match_fuzzy_title;
+use crate::providers::{match_fuzzy_title, normalize_doi_or_http_url};
 use chrono::Utc;
 use reqwest::Client;
 use serde::Deserialize;
@@ -190,6 +190,12 @@ pub async fn enrich_paper_via_openalex(
                     let det_id =
                         crate::providers::deterministic_citing_work_id(&paper.id, &cw_title);
 
+                    let doi_or_url = cw
+                        .doi
+                        .as_deref()
+                        .and_then(normalize_doi_or_http_url)
+                        .or_else(|| normalize_doi_or_http_url(&cw.id));
+
                     citing_works.push(CitingWork {
                         id: det_id,
                         cited_paper_id: paper.id.clone(),
@@ -198,7 +204,7 @@ pub async fn enrich_paper_via_openalex(
                         authors,
                         venue,
                         pub_year: cw.publication_year,
-                        doi_or_url: cw.doi.or(Some(cw.id)),
+                        doi_or_url,
                         intents: Vec::new(),
                         is_influential: false,
                         is_self_citation: is_self,
@@ -212,7 +218,7 @@ pub async fn enrich_paper_via_openalex(
 
     Ok(Some(OpenAlexEnrichment {
         openalex_work_id: work.id,
-        doi: work.doi,
+        doi: work.doi.as_deref().and_then(normalize_doi_or_http_url),
         topics,
         citing_works,
     }))
@@ -232,8 +238,7 @@ pub fn is_author_overlap(
     let mut cited_surnames: Vec<String> = cited_authors_csv
         .split(',')
         .filter_map(|part| {
-            part.trim()
-                .split_whitespace()
+            part.split_whitespace()
                 .last()
                 .map(|s| s.trim_matches('.').to_ascii_lowercase())
         })

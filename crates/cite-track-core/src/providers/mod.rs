@@ -13,6 +13,33 @@ pub fn deterministic_citing_work_id(cited_paper_id: &str, citing_title: &str) ->
     format!("cw:{}", &hex::encode(hasher.finalize())[..20])
 }
 
+/// Normalizes a DOI or external citation URL into a safe `http`/`https` URL,
+/// rejecting untrusted schemes (`javascript:`, `file:`, `data:`, etc.) or
+/// control/whitespace characters.
+pub fn normalize_doi_or_http_url(raw: &str) -> Option<String> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty()
+        || trimmed
+            .chars()
+            .any(|c| c.is_control() || c.is_whitespace())
+    {
+        return None;
+    }
+    let stripped = trimmed
+        .strip_prefix("doi:")
+        .or_else(|| trimmed.strip_prefix("DOI:"))
+        .map(str::trim)
+        .unwrap_or(trimmed);
+    if stripped.starts_with("10.") {
+        return Some(format!("https://doi.org/{stripped}"));
+    }
+    let parsed = url::Url::parse(trimmed).ok()?;
+    match parsed.scheme() {
+        "http" | "https" => Some(trimmed.to_string()),
+        _ => None,
+    }
+}
+
 /// Shared fuzzy title matcher for provider enrichment.
 ///
 /// Safety rails:
