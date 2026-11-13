@@ -19,6 +19,7 @@ pub struct TrayMenuHandles {
     pub indices: MenuItem<tauri::Wry>,
     pub road: MenuItem<tauri::Wry>,
     pub papers: [MenuItem<tauri::Wry>; 3],
+    pub sync_item: MenuItem<tauri::Wry>,
 }
 
 pub struct AppState {
@@ -62,24 +63,41 @@ async fn cmd_get_widget_snapshot(service: State<'_, AppState>) -> Result<WidgetS
         .map_err(|e| e.to_string())
 }
 
+/// Outcome of adding profiles, including the post-add sync result so the UI
+/// can surface rate-limits / network failures instead of silently leaving a
+/// zero-citation stub profile in the menu bar.
+#[derive(serde::Serialize)]
+pub struct AddProfilesOutcome {
+    pub profiles: Vec<Profile>,
+    pub sync_error: Option<String>,
+    pub warnings: Vec<String>,
+}
+
 #[tauri::command]
 async fn cmd_add_profiles(
     app: AppHandle,
     state: State<'_, AppState>,
     input: String,
     sync_immediately: bool,
-) -> Result<Vec<Profile>, String> {
+) -> Result<AddProfilesOutcome, String> {
     let added = state
         .service
         .add_profiles_input(&input)
         .map_err(|e| e.to_string())?;
+    let mut sync_error: Option<String> = None;
+    let mut warnings: Vec<String> = Vec::new();
     if sync_immediately {
-        if let Err(e) = state.service.sync_all(None).await {
-            tracing::warn!("post-add sync failed: {e}");
+        match state.service.sync_all(None).await {
+            Ok(rep) => warnings = rep.warnings,
+            Err(e) => sync_error = Some(e.to_string()),
         }
     }
     refresh_tray_and_bridges(&app, &state.service);
-    Ok(added)
+    Ok(AddProfilesOutcome {
+        profiles: added,
+        sync_error,
+        warnings,
+    })
 }
 
 #[tauri::command]
@@ -298,10 +316,17 @@ fn cmd_sync_window_theme(app: AppHandle, dark: bool) -> Result<(), String> {
 }
 
 fn is_desktop_app_executable(exe: &std::path::Path) -> bool {
-    exe.file_stem()
-        .and_then(|n| n.to_str())
-        .map(|s| s.eq_ignore_ascii_case("cite-track"))
-        .unwrap_or(false)
+    // Compare the bare file name so behavior is identical on every host OS:
+    // `Path::file_stem` treats backslashes as ordinary characters on Unix,
+    // which made Windows-style paths fail to match off-Windows. Split on both
+    // separators, drop a trailing `.exe`, and compare case-insensitively.
+    let raw = exe.to_string_lossy();
+    let base = raw.rsplit(['/', '\\']).next().unwrap_or(&raw);
+    let stem = base
+        .strip_suffix(".exe")
+        .or_else(|| base.strip_suffix(".EXE"))
+        .unwrap_or(base);
+    stem.eq_ignore_ascii_case("cite-track")
 }
 
 fn widget_logical_dimensions_for_preset(preset: WidgetPreset) -> (f64, f64) {
@@ -860,6 +885,9 @@ fn push_tray_label(
 
 fn refresh_tray_and_bridges(app: &AppHandle, service: &CiteTrackService) {
     if let Ok(snap) = service.refresh_widget_snapshot_disk() {
+        // Record the signature so the periodic if-changed loop treats this
+        // publish as fresh and does not immediately rewrite/re-render again.
+        snapshot_signature_changed(&snap);
         publish_snapshot_to_bridges_and_tray(app, &snap);
     }
 }
@@ -911,7 +939,7 @@ fn publish_snapshot_to_bridges_and_tray(app: &AppHandle, snap: &WidgetSnapshot) 
         tracing::warn!("failed to sync OS widget bridges: {e}");
     }
     apply_widget_preset_geometry(app, snap.widget_preset);
-    for label in ["widget", "popover"] {
+    for label in ["widget", "popover", "studio"] {
         if let Some(win) = app.get_webview_window(label) {
             let _ = win.eval("window.dispatchEvent(new CustomEvent('citetrack:refresh'))");
         }
@@ -1216,18 +1244,6 @@ pub fn run_desktop(start_in_background: bool) {
                 None::<&str>,
             )?;
 
-            if let Some(state) = app.try_state::<AppState>() {
-                if let Ok(mut guard) = state.tray_menu.lock() {
-                    *guard = Some(TrayMenuHandles {
-                        header: i_header.clone(),
-                        metrics: i_metrics.clone(),
-                        indices: i_indices.clone(),
-                        road: i_road.clone(),
-                        papers: [i_paper0.clone(), i_paper1.clone(), i_paper2.clone()],
-                    });
-                }
-            }
-
             let sep_actions = PredefinedMenuItem::separator(app)?;
             let i_popover = MenuItem::with_id(
                 app,
@@ -1258,6 +1274,19 @@ pub fn run_desktop(start_in_background: bool) {
             )?;
             let sep_quit = PredefinedMenuItem::separator(app)?;
             let i_quit = MenuItem::with_id(app, "quit", "Quit CiteTrack", true, None::<&str>)?;
+
+            if let Some(state) = app.try_state::<AppState>() {
+                if let Ok(mut guard) = state.tray_menu.lock() {
+                    *guard = Some(TrayMenuHandles {
+                        header: i_header.clone(),
+                        metrics: i_metrics.clone(),
+                        indices: i_indices.clone(),
+                        road: i_road.clone(),
+                        papers: [i_paper0.clone(), i_paper1.clone(), i_paper2.clone()],
+                        sync_item: i_sync.clone(),
+                    });
+                }
+            }
 
             let menu = Menu::with_items(
                 app,
@@ -1317,10 +1346,40 @@ pub fn run_desktop(start_in_background: bool) {
                             let app_clone = app.clone();
                             let svc_clone = svc.clone();
                             tauri::async_runtime::spawn(async move {
-                                if let Err(e) = svc_clone.sync_all(None).await {
+                                // Show visible in-progress feedback in the tray menu.
+                                {
+                                    let runner = app_clone.clone();
+                                    let state_handle = app_clone.clone();
+                                    let _ = runner.run_on_main_thread(move || {
+                                        if let Some(state) = state_handle.try_state::<AppState>() {
+                                            if let Ok(guard) = state.tray_menu.lock() {
+                                                if let Some(m) = guard.as_ref() {
+                                                    let _ = m.sync_item.set_text("↻ Syncing Citations…");
+                                                    let _ = m.sync_item.set_enabled(false);
+                                                }
+                                            }
+                                        }
+                                    });
+                                }
+                                let sync_result = svc_clone.sync_all(None).await;
+                                if let Err(e) = &sync_result {
                                     tracing::warn!("tray-triggered sync failed: {e}");
                                 }
                                 refresh_tray_and_bridges(&app_clone, &svc_clone);
+                                {
+                                    let runner = app_clone.clone();
+                                    let state_handle = app_clone.clone();
+                                    let _ = runner.run_on_main_thread(move || {
+                                        if let Some(state) = state_handle.try_state::<AppState>() {
+                                            if let Ok(guard) = state.tray_menu.lock() {
+                                                if let Some(m) = guard.as_ref() {
+                                                    let _ = m.sync_item.set_text("↻ Sync Citations Now");
+                                                    let _ = m.sync_item.set_enabled(true);
+                                                }
+                                            }
+                                        }
+                                    });
+                                }
                             });
                         }
                         "quit" => {
@@ -1382,9 +1441,29 @@ pub fn run_desktop(start_in_background: bool) {
                 tokio::time::sleep(std::time::Duration::from_millis(1200)).await;
                 refresh_tray_and_bridges(&bg_handle, &bg_service);
 
+                // Catch a stale database shortly after launch (e.g. laptop was
+                // asleep past the refresh interval) without blocking startup.
+                tokio::time::sleep(std::time::Duration::from_secs(10)).await;
+                if bg_service.sync_if_due().await.map(|r| r.is_some()).unwrap_or(false) {
+                    refresh_tray_and_bridges(&bg_handle, &bg_service);
+                }
+
+                // Steady state: attempt a polite auto-sync every minute (the
+                // sync_if_due interval check makes this cheap; the 60s cadence
+                // also absorbs macOS sleep/wake without timer drift) and keep
+                // refreshing bridges when anything else changed the DB.
                 loop {
-                    tokio::time::sleep(std::time::Duration::from_secs(15)).await;
-                    refresh_tray_and_bridges_if_changed(&bg_handle, &bg_service);
+                    tokio::time::sleep(std::time::Duration::from_secs(60)).await;
+                    let synced = bg_service
+                        .sync_if_due()
+                        .await
+                        .map(|r| r.is_some())
+                        .unwrap_or(false);
+                    if synced {
+                        refresh_tray_and_bridges(&bg_handle, &bg_service);
+                    } else {
+                        refresh_tray_and_bridges_if_changed(&bg_handle, &bg_service);
+                    }
                 }
             });
 

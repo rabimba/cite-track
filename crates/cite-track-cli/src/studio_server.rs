@@ -147,30 +147,25 @@ async fn add_profiles(
         .map_err(internal_err)?;
     // Profiles are already committed at this point, so a later sync failure must
     // NOT turn into a 500 (the client would believe the add itself failed).
-    // Instead report partial success: the added list is always returned; a sync
-    // failure downgrades the status to 207 (multi-status, still `ok` for fetch)
-    // and surfaces the message via the X-CiteTrack-Sync-Error header.
+    // Report partial success instead: the added list is always returned, and the
+    // sync failure / rate-limit warnings ride along in the response body so the
+    // UI can surface them (same shape as the Tauri `cmd_add_profiles` command).
     let mut sync_error: Option<String> = None;
+    let mut warnings: Vec<String> = Vec::new();
     if body.sync_immediately.unwrap_or(true) {
-        if let Err(e) = st.service.sync_all(body.override_date.as_deref()).await {
-            sync_error = Some(e.to_string());
+        match st.service.sync_all(body.override_date.as_deref()).await {
+            Ok(rep) => warnings = rep.warnings,
+            Err(e) => sync_error = Some(e.to_string()),
         }
     }
     if let Ok(wsnap) = st.service.get_widget_snapshot(None) {
         let _ = cite_track_os::sync_all_os_widget_bridges(&wsnap);
     }
-    let status = if sync_error.is_some() {
-        StatusCode::MULTI_STATUS
-    } else {
-        StatusCode::OK
-    };
-    let mut resp = (status, Json(added)).into_response();
-    if let Some(err) = sync_error {
-        if let Ok(v) = header::HeaderValue::from_str(&err) {
-            resp.headers_mut().insert("x-citetrack-sync-error", v);
-        }
-    }
-    Ok(resp)
+    Ok(Json(serde_json::json!({
+        "profiles": added,
+        "sync_error": sync_error,
+        "warnings": warnings,
+    })))
 }
 
 async fn delete_profile(
@@ -673,26 +668,24 @@ mod tests {
             .unwrap();
         let mut resp = send(&mut router, req).await;
         let status = resp.status();
-        let sync_err = resp
-            .headers()
-            .get("x-citetrack-sync-error")
-            .cloned()
-            .map(|_| true)
-            .unwrap_or(false);
         let body = read_body(&mut resp).await;
 
-        // Committed profiles must be returned with a non-5xx status; the sync
-        // failure is signalled via 207 + the header, not a 500.
-        assert!(status != StatusCode::INTERNAL_SERVER_ERROR && status != StatusCode::BAD_REQUEST);
-        let added: Vec<serde_json::Value> = serde_json::from_slice(&body).unwrap();
+        // Committed profiles must be returned with a 200 status; the sync
+        // failure rides along in the response body (same shape as the Tauri
+        // `cmd_add_profiles` command), never as a 500.
+        assert_eq!(status, StatusCode::OK);
+        let parsed: serde_json::Value = serde_json::from_slice(&body).unwrap();
+        let added = parsed["profiles"].as_array().expect("profiles array");
         assert!(!added.is_empty(), "added profiles must be in the response");
         assert_eq!(added[0]["id"], "ADA01");
-        if status == StatusCode::MULTI_STATUS {
-            assert!(sync_err, "207 must carry a sync error header");
-        } else {
-            // OK means the (mocked-away) sync surprisingly succeeded; acceptable.
-            assert_eq!(status, StatusCode::OK);
-        }
+        // The mocked sync endpoint is unroutable: per-profile failures are
+        // captured as warnings inside an Ok report, so the warnings array
+        // must be non-empty.
+        assert!(
+            !parsed["warnings"].as_array().expect("warnings array").is_empty()
+                || parsed["sync_error"].as_str().is_some(),
+            "sync failure must be surfaced in the response body"
+        );
     }
 
     #[test]
