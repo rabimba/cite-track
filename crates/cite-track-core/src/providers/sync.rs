@@ -78,6 +78,9 @@ pub async fn sync_profile_with_date(
 
     let mut events: Vec<NotableEvent> = Vec::new();
     let mut new_citations = 0i64;
+    // Warnings accumulated from enrichment (e.g. Semantic Scholar rate
+    // limits) so the scheduler backoff and UI can surface them.
+    let mut enrich_warnings: Vec<String> = Vec::new();
 
     if let Some(prev) = &prev_snapshot {
         let diff = snapshot.total_citations - prev.total_citations;
@@ -195,9 +198,12 @@ pub async fn sync_profile_with_date(
         }
         let current_papers = db.list_papers(profile_id)?;
         // Polite pacing: unauthenticated Semantic Scholar requests are spaced
-        // out, and any rate-limit error pauses S2 enrichment for the rest of
-        // the sync cycle (OpenAlex enrichment continues).
+        // out (after the first call), and any rate-limit error pauses S2
+        // enrichment for the rest of the sync cycle (OpenAlex continues).
+        // The pause is also reported as a warning so the scheduler backoff
+        // and the UI can surface it.
         let mut s2_paused = false;
+        let mut s2_seen = 0usize;
         for paper in current_papers.into_iter().take(15) {
             let needs_enrichment = paper.openalex_work_id.is_none() || paper.recent_delta > 0;
             if !needs_enrichment {
@@ -234,7 +240,10 @@ pub async fn sync_profile_with_date(
                 if s2_paused {
                     Ok(None)
                 } else {
-                    tokio::time::sleep(Duration::from_millis(400)).await;
+                    if s2_seen > 0 {
+                        tokio::time::sleep(Duration::from_millis(400)).await;
+                    }
+                    s2_seen += 1;
                     match enrich_paper_via_s2(
                         client,
                         endpoints,
@@ -248,6 +257,9 @@ pub async fn sync_profile_with_date(
                         // of this cycle to avoid compounding the problem.
                         Err(e) => {
                             s2_paused = true;
+                            enrich_warnings.push(format!(
+                                "Semantic Scholar rate-limited or unreachable; paper enrichment paused ({e})"
+                            ));
                             tracing::warn!("S2 enrichment paused for this cycle: {e}");
                             Err(e)
                         }
@@ -299,7 +311,7 @@ pub async fn sync_profile_with_date(
         synced_profiles: 1,
         total_new_citations: new_citations,
         new_notable_events: events,
-        warnings: Vec::new(),
+        warnings: enrich_warnings,
     })
 }
 

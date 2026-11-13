@@ -276,7 +276,9 @@ package_macos() {
   # Build only the .app first: the WidgetKit extension must be embedded (and
   # both re-signed) BEFORE the .dmg is produced, otherwise the shipped DMG
   # installs an app whose widgets are missing.
-  npx tauri build "${tauri_target_args[@]}" "${tauri_build_args[@]}" -- --features custom-protocol
+  # `${tauri_target_args[@]+"..."}" guards empty-array expansion under
+  # `set -u` on macOS's stock bash 3.2.
+  npx tauri build ${tauri_target_args[@]+"${tauri_target_args[@]}"} "${tauri_build_args[@]}" -- --features custom-protocol
 
   local app_src
   app_src="$(find target -path "*/release/bundle/macos/*.app" -maxdepth 5 | head -n 1 || true)"

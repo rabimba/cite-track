@@ -65,6 +65,11 @@ public struct CiteTrackTimelineProvider: TimelineProvider {
     /// reload requests originating inside the extension; the 30-minute
     /// timeline policy below remains the guaranteed fallback.
     private static func installSnapshotObserver() {
+        // Guard against duplicate observers: WidgetKit may instantiate the
+        // timeline provider multiple times.
+        struct Once { static var installed = false }
+        if Once.installed { return }
+        Once.installed = true
         DistributedNotificationCenter.default().addObserver(
             forName: Notification.Name("org.citetrack.app.snapshot-updated"),
             object: nil,

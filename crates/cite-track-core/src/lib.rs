@@ -151,10 +151,11 @@ impl CiteTrackService {
     }
 
     pub async fn sync_all(&self, override_date: Option<&str>) -> Result<SyncReport> {
-        let report =
-            sync_all_profiles(&self.db, &self.client, &self.endpoints, override_date).await?;
-        self.post_sync_side_effects()?;
-        Ok(report)
+        // Manual/UI/API syncs queue behind any in-flight sync instead of
+        // racing it: duplicate Scholar hits and interleaved DB writes are
+        // exactly what the shared lock exists to prevent.
+        let _guard = self.sync_lock.lock().await;
+        self.sync_all_inner(override_date).await
     }
 
     pub async fn sync_profile(
@@ -162,6 +163,7 @@ impl CiteTrackService {
         profile_id: &str,
         override_date: Option<&str>,
     ) -> Result<SyncReport> {
+        let _guard = self.sync_lock.lock().await;
         let report = sync_profile_with_date(
             &self.db,
             &self.client,
@@ -170,6 +172,13 @@ impl CiteTrackService {
             override_date,
         )
         .await?;
+        self.post_sync_side_effects()?;
+        Ok(report)
+    }
+
+    async fn sync_all_inner(&self, override_date: Option<&str>) -> Result<SyncReport> {
+        let report =
+            sync_all_profiles(&self.db, &self.client, &self.endpoints, override_date).await?;
         self.post_sync_side_effects()?;
         Ok(report)
     }
@@ -187,26 +196,28 @@ impl CiteTrackService {
             return Ok(None);
         }
 
-        let settings = self.db.get_settings()?;
-        let profiles = self.db.list_profiles()?;
-        if profiles.is_empty() {
-            return Ok(None);
-        }
-        let now = Utc::now();
-        let any_due = profiles
-            .iter()
-            .any(|p| is_target_due(p.last_synced_at.as_deref(), settings.refresh_interval_hours, now));
-        if !any_due {
-            return Ok(None);
-        }
-
         // Skip instead of queueing: if a manual/UI sync is running, the
         // scheduler tick does not need to run a second one behind it.
         let Ok(_guard) = self.sync_lock.try_lock() else {
             return Ok(None);
         };
 
-        match self.sync_all(None).await {
+        // Re-check due-ness under the lock: a manual sync completing between
+        // our first read and the lock acquisition refreshes last_synced_at.
+        let settings = self.db.get_settings()?;
+        let profiles = self.db.list_profiles()?;
+        if profiles.is_empty() {
+            return Ok(None);
+        }
+        let now = Utc::now();
+        let any_due = profiles.iter().any(|p| {
+            is_target_due(p.last_synced_at.as_deref(), settings.refresh_interval_hours, now)
+        });
+        if !any_due {
+            return Ok(None);
+        }
+
+        match self.sync_all_inner(None).await {
             Ok(rep) => {
                 if report_hit_rate_limit(&rep.warnings) {
                     arm_backoff(&self.rate_limit_backoff_until);
@@ -1687,6 +1698,42 @@ mod tests {
         // Verifies every mounted expect(): the S2 search endpoint was hit
         // exactly once despite two papers awaiting enrichment.
         mock.verify().await;
+    }
+
+    #[tokio::test]
+    async fn sync_if_due_skips_while_manual_sync_in_flight() {
+        let mock = MockServer::start().await;
+        Mock::given(method("GET"))
+            .and(path("/citations"))
+            .respond_with(
+                ResponseTemplate::new(200)
+                    .set_body_string(mini_scholar_html("3"))
+                    .set_delay(std::time::Duration::from_millis(600)),
+            )
+            .mount(&mock)
+            .await;
+        let endpoints = ProviderEndpoints {
+            scholar_base_url: mock.uri(),
+            openalex_base_url: mock.uri(),
+            s2_base_url: mock.uri(),
+            polite_pool_email: None,
+        };
+        let svc = CiteTrackService::in_memory(endpoints).unwrap();
+        svc.add_profiles_input("LOCK01").unwrap();
+
+        // A manual sync is running (holds the shared sync lock)...
+        let manual_svc = svc.clone();
+        let manual = tokio::spawn(async move { manual_svc.sync_all(None).await });
+        tokio::time::sleep(std::time::Duration::from_millis(150)).await;
+
+        // ...so a concurrent scheduler tick must skip, not run a second sync.
+        let res = svc.sync_if_due().await.unwrap();
+        assert!(
+            res.is_none(),
+            "sync_if_due must skip while a manual sync holds the lock"
+        );
+
+        manual.await.unwrap().unwrap();
     }
 
     #[test]

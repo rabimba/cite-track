@@ -11,6 +11,9 @@ pub enum CiteTrackError {
     #[error("Google Scholar rate-limited or presented CAPTCHA ({0}); existing history preserved")]
     ScholarRateLimited(String),
 
+    #[error("Semantic Scholar rate-limited ({0}); enrichment paused for this cycle")]
+    S2RateLimited(String),
+
     #[error("Invalid Google Scholar profile URL or ID: {0}")]
     InvalidProfileInput(String),
 

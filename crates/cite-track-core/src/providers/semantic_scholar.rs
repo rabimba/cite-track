@@ -97,8 +97,8 @@ pub async fn enrich_paper_via_s2(
     if status.as_u16() == 429 || status.as_u16() == 503 {
         // Surface rate-limiting as an error so the enrichment loop can
         // short-circuit remaining papers instead of hammering the endpoint.
-        return Err(CiteTrackError::Parse(format!(
-            "Semantic Scholar rate-limited (HTTP {})",
+        return Err(CiteTrackError::S2RateLimited(format!(
+            "HTTP {}",
             status.as_u16()
         )));
     }

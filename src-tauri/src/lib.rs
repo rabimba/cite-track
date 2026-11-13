@@ -28,6 +28,20 @@ pub struct AppState {
     pub tray_menu: std::sync::Mutex<Option<TrayMenuHandles>>,
 }
 
+/// True while a tray-triggered sync is running, so extra menu clicks do not
+/// spawn duplicate concurrent syncs (the shared service lock also protects
+/// Scholar, but this keeps the tray item state honest).
+static TRAY_SYNC_IN_FLIGHT: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+/// Resets TRAY_SYNC_IN_FLIGHT when dropped — including on panic unwind, so
+/// the tray item cannot be left stuck in "Syncing…" forever.
+struct TraySyncGuard;
+impl Drop for TraySyncGuard {
+    fn drop(&mut self) {
+        TRAY_SYNC_IN_FLIGHT.store(false, std::sync::atomic::Ordering::SeqCst);
+    }
+}
+
 #[tauri::command]
 fn cmd_host_platform() -> &'static str {
     match cite_track_os::detect_host_platform() {
@@ -1343,9 +1357,23 @@ pub fn run_desktop(start_in_background: bool) {
                             let _ = open_external_url("https://rabimba.github.io");
                         }
                         "sync" => {
+                            if TRAY_SYNC_IN_FLIGHT
+                                .compare_exchange(
+                                    false,
+                                    true,
+                                    std::sync::atomic::Ordering::SeqCst,
+                                    std::sync::atomic::Ordering::SeqCst,
+                                )
+                                .is_err()
+                            {
+                                return; // a tray sync is already running
+                            }
                             let app_clone = app.clone();
                             let svc_clone = svc.clone();
                             tauri::async_runtime::spawn(async move {
+                                // Reset TRAY_SYNC_IN_FLIGHT on scope exit —
+                                // including panic unwind.
+                                let _guard = TraySyncGuard;
                                 // Show visible in-progress feedback in the tray menu.
                                 {
                                     let runner = app_clone.clone();
