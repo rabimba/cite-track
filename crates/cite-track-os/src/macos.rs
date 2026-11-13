@@ -45,10 +45,10 @@ pub mod imp {
     /// Best-effort only: silently skips when Foundation isn't loaded in this
     /// process (e.g. the CLI binary before any AppKit/Foundation use).
     pub fn notify_widgetkit_reload() {
-        use objc2::runtime::Class;
+        use objc2::runtime::AnyClass;
         use objc2_foundation::NSString;
         unsafe {
-            let Some(center_cls) = Class::get("NSDistributedNotificationCenter") else {
+            let Some(center_cls) = AnyClass::get("NSDistributedNotificationCenter") else {
                 return;
             };
             let center: *mut AnyObject = msg_send![center_cls, defaultCenter];

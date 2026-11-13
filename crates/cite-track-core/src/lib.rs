@@ -1648,13 +1648,13 @@ mod tests {
         // Two distinct papers so enrichment loops twice.
         Mock::given(method("GET"))
             .and(path("/citations"))
-            .respond_with(ResponseTemplate::new(200).set_body_string(format!(
+            .respond_with(ResponseTemplate::new(200).set_body_string(
                 r#"<html><body><div id="gsc_prf_in">Dr. Two Papers</div>
                 <table id="gsc_a_b">
                   <tr class="gsc_a_tr"><td class="gsc_a_t"><a class="gsc_a_at" href="/citations?citation_for_view=T:P1">Alpha Benchmark Systems Paper</a></td><td class="gsc_a_c"><a class="gsc_a_ac">7</a></td><td class="gsc_a_y"><span class="gsc_a_h">2024</span></td></tr>
                   <tr class="gsc_a_tr"><td class="gsc_a_t"><a class="gsc_a_at" href="/citations?citation_for_view=T:P2">Beta Federated Learning Networks Paper</a></td><td class="gsc_a_c"><a class="gsc_a_ac">5</a></td><td class="gsc_a_y"><span class="gsc_a_h">2025</span></td></tr>
                 </table></body></html>"#
-            )))
+            ))
             .mount(&mock)
             .await;
 
