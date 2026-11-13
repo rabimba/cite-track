@@ -354,8 +354,17 @@ impl CiteTrackService {
             .map(|s| s.total_citations)
             .unwrap_or(0);
         let h_idx = latest_snapshot.as_ref().map(|s| s.h_index).unwrap_or(0);
-        let menu_bar_label =
-            format_menu_bar_label(settings.menu_bar_format, total, delta_30d, h_idx);
+        let menu_bar_label = format_menu_bar_label(
+            settings.menu_bar_format,
+            total,
+            delta_30d,
+            h_idx,
+            crate::widget_bridge::delta_baseline_age_days(
+                &self.db,
+                std::slice::from_ref(&active.id),
+                ref_date,
+            ),
+        );
 
         Ok(DashboardState {
             active_profile: Some(active),
@@ -1343,7 +1352,9 @@ mod tests {
             .get_dashboard_state(Some("ADA01"), Some(ref_day2))
             .unwrap();
         assert_eq!(state2.delta_30d, 7);
-        assert_eq!(state2.menu_bar_label, "105 +7");
+        // Day-2 baseline (2026-10-15) is 22 days old (< 30), so the delta
+        // carries the honest window label instead of implying a true 30d.
+        assert_eq!(state2.menu_bar_label, "105 +7·22d");
 
         let analytics = state2.analytics.unwrap();
         // Verify OpenAlex + S2 fused citing works & self-citation detection!
