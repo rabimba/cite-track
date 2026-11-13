@@ -1,5 +1,5 @@
 import React, { useRef, useState } from 'react';
-import { openExternalUrl, openStudioWindow, scrubTimeMachine, setPaperStarred, syncNow } from '../api';
+import { openExternalUrl, openStudioWindow, saveSettings, scrubTimeMachine, setPaperStarred, syncNow } from '../api';
 import { YearlyHistogramSvg } from '../components/Charts';
 import type { DashboardState, TimeMachineState } from '../types';
 
@@ -81,7 +81,12 @@ export const QuickPopover: React.FC<{
               // Reset time-machine view before switching profiles (matches Studio).
               setTmIndex(null);
               setTmState(null);
-              onRefresh(e.target.value);
+              const selected = e.target.value;
+              // Persist so the menu bar / desktop widget follow the popover's
+              // selection instead of staying pinned to the primary profile.
+              void saveSettings({ ...dashboard.settings, active_target_id: selected || null })
+                .catch(() => undefined)
+                .then(() => onRefresh(selected));
             }}
             aria-label="Select profile"
           >

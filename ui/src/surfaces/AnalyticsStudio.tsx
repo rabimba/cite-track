@@ -154,10 +154,18 @@ export const AnalyticsStudio: React.FC<{
     if (!batchInput.trim()) return;
     setAdding(true);
     try {
-      const added = await addProfiles(batchInput, true);
+      const result = await addProfiles(batchInput, true);
       setBatchInput('');
-      await onRefresh(added[0]?.id);
-      setActionError(null);
+      await onRefresh(result.profiles[0]?.id);
+      // Surface post-add sync failures / provider rate-limits: the profiles
+      // are committed, but the menu bar would otherwise show a stale 0.
+      if (result.sync_error) {
+        setActionError(`Profiles added, but sync failed: ${result.sync_error}`);
+      } else if (result.warnings.length > 0) {
+        setActionError(result.warnings.join(' · '));
+      } else {
+        setActionError(null);
+      }
     } catch (err) {
       setActionError(`Add profiles failed: ${err instanceof Error ? err.message : String(err)}`);
     } finally {
@@ -200,10 +208,9 @@ export const AnalyticsStudio: React.FC<{
   };
 
   const handleSaveSettings = async (settings: AppSettings) => {
-    if (!activeProfile) return;
     try {
       await saveSettings(settings);
-      await onRefresh(activeProfile.id);
+      await onRefresh(activeProfile?.id);
       setActionError(null);
     } catch (err) {
       setActionError(`Save settings failed: ${err instanceof Error ? err.message : String(err)}`);
@@ -233,7 +240,12 @@ export const AnalyticsStudio: React.FC<{
               onChange={(e) => {
                 setTmIndex(null);
                 setTmState(null);
-                onRefresh(e.target.value);
+                const selected = e.target.value;
+                // Persist the selection so the menu bar / desktop widget track
+                // the same profile the Studio is showing.
+                void saveSettings({ ...dashboard.settings, active_target_id: selected || null })
+                  .catch(() => undefined)
+                  .then(() => onRefresh(selected));
               }}
               data-testid="studio-profile-select"
             >
@@ -1089,6 +1101,33 @@ export const AnalyticsStudio: React.FC<{
                       </label>
 
                       <label style={{ display: 'grid', gap: 4 }}>
+                        <span style={{ fontWeight: 600 }}>Menu Bar &amp; Widget Target</span>
+                        <select
+                          className="select"
+                          value={dashboard.settings.active_target_id ?? ''}
+                          onChange={(e) => {
+                            handleSaveSettings({
+                              ...dashboard.settings,
+                              active_target_id: e.target.value || null,
+                            });
+                          }}
+                          data-testid="menubar-target-select"
+                        >
+                          <option value="">Auto (primary profile)</option>
+                          {dashboard.profiles.map((p) => (
+                            <option key={p.id} value={p.id}>
+                              Profile — {p.display_name}
+                            </option>
+                          ))}
+                          {dashboard.groups.map((g) => (
+                            <option key={`group:${g.group.id}`} value={`group:${g.group.id}`}>
+                              Group — {g.group.name}
+                            </option>
+                          ))}
+                        </select>
+                      </label>
+
+                      <label style={{ display: 'grid', gap: 4 }}>
                         <span style={{ fontWeight: 600 }}>Google Scholar Refresh Schedule</span>
                         <select
                           className="select"
@@ -1105,6 +1144,21 @@ export const AnalyticsStudio: React.FC<{
                           <option value={12}>Every 12 hours</option>
                           <option value={6}>Every 6 hours</option>
                         </select>
+                      </label>
+
+                      <label style={{ display: 'flex', alignItems: 'center', gap: 8 }}>
+                        <input
+                          type="checkbox"
+                          checked={dashboard.settings.enable_enrichment}
+                          onChange={(e) => {
+                            handleSaveSettings({
+                              ...dashboard.settings,
+                              enable_enrichment: e.target.checked,
+                            });
+                          }}
+                          data-testid="enable-enrichment-checkbox"
+                        />
+                        <span>Enrich papers via OpenAlex &amp; Semantic Scholar (topics, citing works)</span>
                       </label>
 
                       <label style={{ display: 'flex', alignItems: 'center', gap: 8 }}>
