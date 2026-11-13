@@ -51,11 +51,27 @@ public struct CiteTrackEntry: TimelineEntry {
 }
 
 public struct CiteTrackTimelineProvider: TimelineProvider {
-    public init() {}
+    public init() {
+        Self.installSnapshotObserver()
+    }
 
     private func currentLens() -> Int {
         let defaults = UserDefaults.standard
         return max(0, min(3, defaults.integer(forKey: activeLensKey)))
+    }
+
+    /// Observes the desktop app's snapshot-updated distributed notification so
+    /// the widget reflects fresh citations promptly. Note: WidgetKit may ignore
+    /// reload requests originating inside the extension; the 30-minute
+    /// timeline policy below remains the guaranteed fallback.
+    private static func installSnapshotObserver() {
+        DistributedNotificationCenter.default().addObserver(
+            forName: Notification.Name("org.citetrack.app.snapshot-updated"),
+            object: nil,
+            queue: .main
+        ) { _ in
+            WidgetCenter.shared.reloadAllTimelines()
+        }
     }
 
     public func placeholder(in context: Context) -> CiteTrackEntry {
