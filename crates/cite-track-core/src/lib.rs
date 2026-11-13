@@ -36,6 +36,12 @@ pub struct CiteTrackService {
     db: Database,
     client: Client,
     endpoints: ProviderEndpoints,
+    /// Serializes network syncs so manual, tray, scheduler, and API-triggered
+    /// syncs never interleave (duplicate Scholar hits / DB write races).
+    sync_lock: std::sync::Arc<tokio::sync::Mutex<()>>,
+    /// Shared in-process cooldown after a rate-limit or network failure, so a
+    /// laptop that wakes offline does not hammer Scholar every scheduler tick.
+    rate_limit_backoff_until: std::sync::Arc<std::sync::Mutex<Option<std::time::Instant>>>,
 }
 
 impl CiteTrackService {
@@ -61,6 +67,8 @@ impl CiteTrackService {
             db,
             client,
             endpoints,
+            sync_lock: std::sync::Arc::new(tokio::sync::Mutex::new(())),
+            rate_limit_backoff_until: std::sync::Arc::new(std::sync::Mutex::new(None)),
         })
     }
 
@@ -164,6 +172,52 @@ impl CiteTrackService {
         .await?;
         self.post_sync_side_effects()?;
         Ok(report)
+    }
+
+    /// Auto-sync entry point for background schedulers.
+    ///
+    /// Syncs only when at least one tracked profile is due per the persisted
+    /// `refresh_interval_hours` setting (clamped to >= 1h). Returns `Ok(None)`
+    /// — a no-op — when nothing is due, another sync is already in flight
+    /// (lock held elsewhere), or a previous rate-limit/network failure put the
+    /// service into its polite backoff cooldown. Propagates the `SyncReport`
+    /// when a sync actually ran.
+    pub async fn sync_if_due(&self) -> Result<Option<SyncReport>> {
+        if backoff_active(&self.rate_limit_backoff_until, SYNC_BACKOFF_COOLDOWN) {
+            return Ok(None);
+        }
+
+        let settings = self.db.get_settings()?;
+        let profiles = self.db.list_profiles()?;
+        if profiles.is_empty() {
+            return Ok(None);
+        }
+        let now = Utc::now();
+        let any_due = profiles
+            .iter()
+            .any(|p| is_target_due(p.last_synced_at.as_deref(), settings.refresh_interval_hours, now));
+        if !any_due {
+            return Ok(None);
+        }
+
+        // Skip instead of queueing: if a manual/UI sync is running, the
+        // scheduler tick does not need to run a second one behind it.
+        let Ok(_guard) = self.sync_lock.try_lock() else {
+            return Ok(None);
+        };
+
+        match self.sync_all(None).await {
+            Ok(rep) => {
+                if report_hit_rate_limit(&rep.warnings) {
+                    arm_backoff(&self.rate_limit_backoff_until);
+                }
+                Ok(Some(rep))
+            }
+            Err(e) => {
+                arm_backoff(&self.rate_limit_backoff_until);
+                Err(e)
+            }
+        }
     }
 
     fn post_sync_side_effects(&self) -> Result<()> {
@@ -363,6 +417,57 @@ impl CiteTrackService {
     pub fn export_tenure_markdown(&self, profile_id: &str) -> Result<String> {
         generate_markdown_tenure_report(&self.db, profile_id)
     }
+}
+
+/// Polite cooldown applied after a failed or rate-limited auto-sync attempt.
+/// Manual "Sync Now" always runs immediately; only the scheduler honors this.
+const SYNC_BACKOFF_COOLDOWN: std::time::Duration = std::time::Duration::from_secs(60 * 60);
+
+/// Pure due check: a profile is due when it has never been synced, its stored
+/// timestamp is unparseable, or the configured refresh interval has elapsed.
+/// `interval_hours` is clamped to at least 1 so a bad settings value cannot
+/// turn the scheduler into a request flood.
+pub fn is_target_due(last_synced_at: Option<&str>, interval_hours: u32, now: chrono::DateTime<chrono::Utc>) -> bool {
+    let interval = chrono::Duration::hours(interval_hours.clamp(1, 24 * 30) as i64);
+    let Some(ts) = last_synced_at else {
+        return true;
+    };
+    match chrono::DateTime::parse_from_rfc3339(ts) {
+        Ok(t) => now.signed_duration_since(t.with_timezone(&chrono::Utc)) >= interval,
+        Err(_) => true,
+    }
+}
+
+/// Whether a sync report's warnings indicate a provider rate limit / CAPTCHA
+/// (which must arm the scheduler backoff rather than trigger retries).
+pub fn report_hit_rate_limit(warnings: &[String]) -> bool {
+    warnings
+        .iter()
+        .any(|w| w.to_ascii_lowercase().contains("rate-limited") || w.to_ascii_lowercase().contains("rate limit"))
+}
+
+fn backoff_active(cell: &std::sync::Mutex<Option<std::time::Instant>>, cooldown: std::time::Duration) -> bool {
+    let mut guard = match cell.lock() {
+        Ok(g) => g,
+        Err(p) => p.into_inner(),
+    };
+    match *guard {
+        Some(t) if t.elapsed() < cooldown => true,
+        Some(_) => {
+            // Cooldown expired; clear it so we don't accumulate stale instants.
+            *guard = None;
+            false
+        }
+        None => false,
+    }
+}
+
+fn arm_backoff(cell: &std::sync::Mutex<Option<std::time::Instant>>) {
+    let mut guard = match cell.lock() {
+        Ok(g) => g,
+        Err(p) => p.into_inner(),
+    };
+    *guard = Some(std::time::Instant::now());
 }
 
 pub fn endpoints_from_env() -> ProviderEndpoints {
@@ -1554,5 +1659,62 @@ mod tests {
         assert_eq!(normalize_doi_or_http_url("javascript:alert(1)"), None);
         assert_eq!(normalize_doi_or_http_url("file:///C:/Windows/win.ini"), None);
         assert_eq!(normalize_doi_or_http_url("https://evil.com/a b"), None);
+    }
+
+    // --- Auto-sync due logic ----------------------------------------------
+
+    #[test]
+    fn is_target_due_flags_never_synced_profiles() {
+        assert!(is_target_due(None, 24, Utc::now()));
+    }
+
+    #[test]
+    fn is_target_due_respects_refresh_interval() {
+        let now = Utc::now();
+        let fresh = (now - chrono::Duration::hours(2)).to_rfc3339();
+        let stale = (now - chrono::Duration::hours(25)).to_rfc3339();
+        assert!(!is_target_due(Some(&fresh), 24, now));
+        assert!(is_target_due(Some(&stale), 24, now));
+    }
+
+    #[test]
+    fn is_target_due_clamps_zero_interval_to_one_hour() {
+        let now = Utc::now();
+        let one_minute_ago = (now - chrono::Duration::minutes(1)).to_rfc3339();
+        let two_hours_ago = (now - chrono::Duration::hours(2)).to_rfc3339();
+        assert!(!is_target_due(Some(&one_minute_ago), 0, now));
+        assert!(is_target_due(Some(&two_hours_ago), 0, now));
+    }
+
+    #[test]
+    fn is_target_due_treats_unparseable_timestamp_as_due() {
+        assert!(is_target_due(Some("not-a-date"), 24, Utc::now()));
+    }
+
+    #[test]
+    fn report_hit_rate_limit_matches_warning_text() {
+        assert!(report_hit_rate_limit(&[
+            "Profile x: Scholar rate-limited (HTTP status 429)".to_string()
+        ]));
+        assert!(report_hit_rate_limit(&[
+            "Profile x: sync failed: rate limit exceeded".to_string()
+        ]));
+        assert!(!report_hit_rate_limit(&["Profile x: sync failed: boom".to_string()]));
+        assert!(!report_hit_rate_limit(&[]));
+    }
+
+    #[tokio::test]
+    async fn sync_if_due_is_noop_without_profiles() {
+        let svc = CiteTrackService::in_memory(ProviderEndpoints::default()).unwrap();
+        assert!(svc.sync_if_due().await.unwrap().is_none());
+    }
+
+    #[tokio::test]
+    async fn sync_if_due_skips_freshly_synced_profiles() {
+        let svc = CiteTrackService::in_memory(ProviderEndpoints::default()).unwrap();
+        let mut p = stub_profile("TEST1");
+        p.last_synced_at = Some(Utc::now().to_rfc3339());
+        svc.db().upsert_profile(&p).unwrap();
+        assert!(svc.sync_if_due().await.unwrap().is_none());
     }
 }
