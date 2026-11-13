@@ -194,6 +194,10 @@ pub async fn sync_profile_with_date(
             effective_endpoints.polite_pool_email = Some(email.to_string());
         }
         let current_papers = db.list_papers(profile_id)?;
+        // Polite pacing: unauthenticated Semantic Scholar requests are spaced
+        // out, and any rate-limit error pauses S2 enrichment for the rest of
+        // the sync cycle (OpenAlex enrichment continues).
+        let mut s2_paused = false;
         for paper in current_papers.into_iter().take(15) {
             let needs_enrichment = paper.openalex_work_id.is_none() || paper.recent_delta > 0;
             if !needs_enrichment {
@@ -226,9 +230,30 @@ pub async fn sync_profile_with_date(
                 }
             }
 
-            if let Ok(Some(s2)) =
-                enrich_paper_via_s2(client, endpoints, &paper, &fetched_profile.display_name).await
-            {
+            let s2_result: Result<Option<crate::providers::semantic_scholar::S2Enrichment>> =
+                if s2_paused {
+                    Ok(None)
+                } else {
+                    tokio::time::sleep(Duration::from_millis(400)).await;
+                    match enrich_paper_via_s2(
+                        client,
+                        endpoints,
+                        &paper,
+                        &fetched_profile.display_name,
+                    )
+                    .await
+                    {
+                        Ok(r) => Ok(r),
+                        // Any S2 failure (rate limit, network) pauses the rest
+                        // of this cycle to avoid compounding the problem.
+                        Err(e) => {
+                            s2_paused = true;
+                            tracing::warn!("S2 enrichment paused for this cycle: {e}");
+                            Err(e)
+                        }
+                    }
+                };
+            if let Ok(Some(s2)) = s2_result {
                 s2_id = Some(s2.s2_paper_id);
                 influential = s2.influential_citation_count.max(influential);
                 if merged_topics.is_empty() && !s2.topics.is_empty() {

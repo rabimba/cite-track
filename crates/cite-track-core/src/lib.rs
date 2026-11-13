@@ -1641,6 +1641,54 @@ mod tests {
         );
     }
 
+    #[tokio::test]
+    async fn s2_rate_limit_short_circuits_enrichment_for_remaining_papers() {
+        let mock = MockServer::start().await;
+
+        // Two distinct papers so enrichment loops twice.
+        Mock::given(method("GET"))
+            .and(path("/citations"))
+            .respond_with(ResponseTemplate::new(200).set_body_string(format!(
+                r#"<html><body><div id="gsc_prf_in">Dr. Two Papers</div>
+                <table id="gsc_a_b">
+                  <tr class="gsc_a_tr"><td class="gsc_a_t"><a class="gsc_a_at" href="/citations?citation_for_view=T:P1">Alpha Benchmark Systems Paper</a></td><td class="gsc_a_c"><a class="gsc_a_ac">7</a></td><td class="gsc_a_y"><span class="gsc_a_h">2024</span></td></tr>
+                  <tr class="gsc_a_tr"><td class="gsc_a_t"><a class="gsc_a_at" href="/citations?citation_for_view=T:P2">Beta Federated Learning Networks Paper</a></td><td class="gsc_a_c"><a class="gsc_a_ac">5</a></td><td class="gsc_a_y"><span class="gsc_a_h">2025</span></td></tr>
+                </table></body></html>"#
+            )))
+            .mount(&mock)
+            .await;
+
+        Mock::given(method("GET"))
+            .and(path("/works"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({ "results": [] })))
+            .mount(&mock)
+            .await;
+
+        // S2 rate-limits the very first search; remaining papers must not
+        // keep hammering the endpoint within the same sync cycle.
+        Mock::given(method("GET"))
+            .and(path("/paper/search"))
+            .respond_with(ResponseTemplate::new(429))
+            .expect(1)
+            .mount(&mock)
+            .await;
+
+        let endpoints = ProviderEndpoints {
+            scholar_base_url: mock.uri(),
+            openalex_base_url: mock.uri(),
+            s2_base_url: mock.uri(),
+            polite_pool_email: None,
+        };
+        let svc = CiteTrackService::in_memory(endpoints).unwrap();
+        svc.add_profiles_input("S2T01").unwrap();
+        let rep = svc.sync_profile("S2T01", None).await.unwrap();
+        assert_eq!(rep.synced_profiles, 1);
+
+        // Verifies every mounted expect(): the S2 search endpoint was hit
+        // exactly once despite two papers awaiting enrichment.
+        mock.verify().await;
+    }
+
     #[test]
     fn normalizes_doi_and_rejects_unsafe_url_schemes() {
         use crate::providers::normalize_doi_or_http_url;
