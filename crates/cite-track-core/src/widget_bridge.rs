@@ -5,113 +5,19 @@ use crate::models::{MenuBarFormat, WidgetPaperItem, WidgetSnapshot, WidgetYearBa
 use chrono::{NaiveDate, Utc};
 use std::path::{Path, PathBuf};
 
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn short_delta_baseline_annotates_the_actual_window() {
-        assert_eq!(
-            format_menu_bar_label(MenuBarFormat::TotalAndDelta, 414, 1, 11, Some(5)),
-            "414 +1·5d"
-        );
-    }
-
-    #[test]
-    fn full_30d_baseline_stays_clean() {
-        assert_eq!(
-            format_menu_bar_label(MenuBarFormat::TotalAndDelta, 414, 1, 11, Some(30)),
-            "414 +1"
-        );
-        // Older-than-30 baselines are capped: still a true 30d+ delta.
-        assert_eq!(
-            format_menu_bar_label(MenuBarFormat::TotalAndDelta, 414, 1, 11, Some(45)),
-            "414 +1"
-        );
-    }
-
-    #[test]
-    fn delta_only_format_annotates_short_windows() {
-        assert_eq!(
-            format_menu_bar_label(MenuBarFormat::DeltaOnly, 414, 1, 11, Some(2)),
-            "+1·2d"
-        );
-    }
-
-    #[test]
-    fn zero_delta_never_annotates() {
-        assert_eq!(
-            format_menu_bar_label(MenuBarFormat::TotalAndDelta, 414, 0, 11, Some(2)),
-            "414"
-        );
-    }
-
-    #[test]
-    fn widget_snapshot_menu_bar_text_annotates_young_history() {
-        let db = Database::open_in_memory().unwrap();
-        let profile = crate::models::Profile {
-            id: "WIN1".to_string(),
-            display_name: "Window Tester".to_string(),
-            affiliation: String::new(),
-            avatar_url: None,
-            scholar_url: "https://scholar.google.com/citations?user=WIN1".to_string(),
-            openalex_author_id: None,
-            s2_author_id: None,
-            orcid: None,
-            is_primary: true,
-            created_at: "2026-11-01T00:00:00+00:00".to_string(),
-            last_synced_at: None,
-        };
-        db.upsert_profile(&profile).unwrap();
-        let ref_date = NaiveDate::from_ymd_opt(2026, 11, 13).unwrap();
-        let mk = |date: &str, total: i64| crate::models::Snapshot {
-            id: 0,
-            profile_id: "WIN1".to_string(),
-            captured_date: date.to_string(),
-            captured_at: format!("{date}T12:00:00+00:00"),
-            is_year_snapshot: false,
-            total_citations: total,
-            total_citations_5y: total,
-            h_index: 5,
-            h_index_5y: 5,
-            i10_index: 1,
-            i10_index_5y: 1,
-            yearly_counts: Default::default(),
-        };
-        db.record_snapshot_and_papers(&mk("2026-11-08", 400), &[]).unwrap();
-        db.record_snapshot_and_papers(&mk("2026-11-13", 414), &[]).unwrap();
-
-        let snap = build_widget_snapshot(&db, ref_date).unwrap();
-        // Baseline is 5 days old: the +14 must be labeled, not implied 30d.
-        assert_eq!(snap.menu_bar_text, "414 +14·5d");
-    }
-}
-
-/// Menu bar label. `delta_window_days` is the age of the delta's baseline
-/// snapshot: when history does not yet span 30 days, the delta is suffixed
-/// with the actual window (`+1·5d`) so the number is honest instead of
-/// implying "gained in 30 days" or "gained today". Pass `None` to never
-/// annotate (treated as a full 30-day window).
 pub fn format_menu_bar_label(
     format: MenuBarFormat,
     total_citations: i64,
     delta: i64,
     h_index: i64,
-    delta_window_days: Option<i64>,
 ) -> String {
     let total_str = format_int_thousands(total_citations);
-    // Only annotate while the baseline is younger than the nominal 30-day
-    // window; a delta backed by a true 30-day baseline stays unannotated.
-    let window_suffix = match delta_window_days {
-        Some(days) if days < 30 && days > 0 => format!("·{days}d"),
-        _ => String::new(),
-    };
     match format {
         MenuBarFormat::TotalAndDelta => {
             if delta > 0 {
-                format!("{total_str} +{delta}{window_suffix}")
+                format!("{total_str} +{delta}")
             } else if delta < 0 {
-                format!("{total_str} {delta}{window_suffix}")
+                format!("{total_str} {delta}")
             } else {
                 total_str
             }
@@ -120,7 +26,7 @@ pub fn format_menu_bar_label(
         MenuBarFormat::TotalOnly => total_str,
         MenuBarFormat::DeltaOnly => {
             if delta > 0 {
-                format!("+{delta}{window_suffix}")
+                format!("+{delta}")
             } else {
                 "0".to_string()
             }
@@ -133,28 +39,6 @@ pub fn format_menu_bar_label(
             }
         }
     }
-}
-
-/// Age (in days) of the oldest daily snapshot across `profile_ids`, clamped
-/// to at least 1 and capped at 30 (>= 30 means a true 30-day baseline exists).
-/// `None` when no snapshots exist yet (treated as full window, no annotation).
-pub fn delta_baseline_age_days(
-    db: &Database,
-    profile_ids: &[String],
-    reference_date: NaiveDate,
-) -> Option<i64> {
-    let mut min_date: Option<NaiveDate> = None;
-    for pid in profile_ids {
-        for s in db.list_snapshots(pid).unwrap_or_default() {
-            if s.is_year_snapshot {
-                continue;
-            }
-            if let Ok(d) = NaiveDate::parse_from_str(&s.captured_date, "%Y-%m-%d") {
-                min_date = Some(min_date.map_or(d, |m: NaiveDate| m.min(d)));
-            }
-        }
-    }
-    min_date.map(|d| (reference_date - d).num_days().clamp(1, 30))
 }
 
 pub fn build_widget_snapshot(db: &Database, reference_date: NaiveDate) -> Result<WidgetSnapshot> {
@@ -194,7 +78,6 @@ pub fn build_widget_snapshot(db: &Database, reference_date: NaiveDate) -> Result
                     gs.total_citations,
                     gs.delta_30d,
                     gs.combined_h_index,
-                    delta_baseline_age_days(db, &gs.group.member_profile_ids, reference_date),
                 );
                 return Ok(WidgetSnapshot {
                     schema_version: 1,
@@ -311,6 +194,9 @@ pub fn build_widget_snapshot(db: &Database, reference_date: NaiveDate) -> Result
     } else {
         format_int_thousands(analytics.delta_30d)
     };
+    let menu_bar_text =
+        format_menu_bar_label(settings.menu_bar_format, total, analytics.delta_30d, h_idx);
+
     // Build normalized 8-12 point sparkline from historical snapshots or yearly histogram
     let history = db.list_snapshots(&profile.id)?;
     let daily_hist: Vec<_> = history
@@ -388,14 +274,6 @@ pub fn build_widget_snapshot(db: &Database, reference_date: NaiveDate) -> Result
             is_starred: p.is_starred,
         })
         .collect();
-
-    let menu_bar_text = format_menu_bar_label(
-        settings.menu_bar_format,
-        total,
-        analytics.delta_30d,
-        h_idx,
-        delta_baseline_age_days(db, std::slice::from_ref(&profile.id), reference_date),
-    );
 
     Ok(WidgetSnapshot {
         schema_version: 1,
