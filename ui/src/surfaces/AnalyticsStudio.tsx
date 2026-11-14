@@ -452,7 +452,8 @@ export const AnalyticsStudio: React.FC<{
                       {(snap?.total_citations ?? 0).toLocaleString()}
                       {!tmState && (
                         <span className="delta-pill" data-testid="hero-delta-30d">
-                          {dashboard.delta_30d >= 0 ? `+${dashboard.delta_30d}` : dashboard.delta_30d} 30d
+                          {dashboard.delta_30d >= 0 ? `+${dashboard.delta_30d}` : dashboard.delta_30d}{' '}
+                          {dashboard.delta_label || '30d'}
                         </span>
                       )}
                     </div>
@@ -1074,10 +1075,10 @@ export const AnalyticsStudio: React.FC<{
                           }}
                           data-testid="menubar-format-select"
                         >
-                          <option value="total_and_delta">Total + 30d Delta (1,436 +8)</option>
+                          <option value="total_and_delta">Total + Today's Gain (1,436 ↑8)</option>
                           <option value="total_and_h_index">Total + h-index (1,436 · h19)</option>
                           <option value="total_only">Total Count Only (1,436)</option>
-                          <option value="delta_only">Delta Only (+8)</option>
+                          <option value="delta_only">Delta Only (↑8)</option>
                           <option value="minimal_icon_until_change">Quiet Icon Until New Citation</option>
                         </select>
                       </label>

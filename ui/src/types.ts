@@ -213,6 +213,8 @@ export interface DashboardState {
   latest_snapshot: Snapshot | null;
   delta_7d: number;
   delta_30d: number;
+  delta_today: number;
+  delta_label: string;
   starred_papers: Paper[];
   recently_cited_papers: Paper[];
   all_papers: Paper[];
@@ -252,6 +254,8 @@ export interface WidgetSnapshot {
   delta_7d: number;
   delta_30d: number;
   formatted_delta: string;
+  delta_today?: number;
+  delta_label?: string;
   h_index: number;
   h_index_5y?: number;
   i10_index: number;

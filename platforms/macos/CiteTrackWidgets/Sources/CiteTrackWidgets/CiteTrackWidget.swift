@@ -244,7 +244,7 @@ struct CiteTrackWidgetEntryView: View {
                             }
                         }
 
-                        Text("7d: +\(max(0, s.delta7d)) · 30d: \(s.formattedDelta) · Total: \(s.formattedTotal)")
+                        Text("7d: +\(max(0, s.delta7d)) · 30d: \(s.formattedDelta) \(s.deltaLabel ?? "30d") · Total: \(s.formattedTotal)")
                             .font(.system(size: 11))
                             .monospacedDigit()
                             .foregroundStyle(.secondary)

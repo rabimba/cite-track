@@ -317,6 +317,14 @@ pub struct DashboardState {
     pub latest_snapshot: Option<Snapshot>,
     pub delta_7d: i64,
     pub delta_30d: i64,
+    /// Citations gained today (local calendar day). 0 when no snapshot has
+    /// been captured today yet — the daily count auto-resets at midnight.
+    #[serde(default)]
+    pub delta_today: i64,
+    /// Honest label for the multi-day delta: `"30d"` once a true 30-day
+    /// baseline exists, otherwise `"since YYYY-MM-DD"`.
+    #[serde(default)]
+    pub delta_label: String,
     pub starred_papers: Vec<Paper>,
     pub recently_cited_papers: Vec<Paper>,
     pub all_papers: Vec<Paper>,
@@ -364,6 +372,12 @@ pub struct WidgetSnapshot {
     pub delta_7d: i64,
     pub delta_30d: i64,
     pub formatted_delta: String,
+    /// Citations gained today (local calendar day); 0 before today's first sync.
+    #[serde(default)]
+    pub delta_today: i64,
+    /// `"30d"` when a true 30-day baseline exists, else `"since YYYY-MM-DD"`.
+    #[serde(default)]
+    pub delta_label: String,
     pub h_index: i64,
     #[serde(default)]
     pub h_index_5y: i64,

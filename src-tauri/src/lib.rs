@@ -771,9 +771,10 @@ fn format_menu_rows(snap: &WidgetSnapshot) -> (String, String, String, String, [
         format!("{} · {}", snap.display_name, snap.subtitle)
     };
     let metrics = format!(
-        "Citations: {} ({})  ·  5y: {}  ·  {}: {}",
+        "Citations: {} (+{} {})  ·  5y: {}  ·  {}: {}",
         snap.formatted_total,
         snap.formatted_delta,
+        snap.delta_label,
         snap.total_citations_5y,
         snap.current_year_label,
         snap.current_year_citations
@@ -815,7 +816,7 @@ fn push_tray_label(
     label: String,
     tooltip: String,
     total_citations: i64,
-    delta_30d: i64,
+    delta_today: i64,
     configured: bool,
 ) {
     #[cfg(target_os = "linux")]
@@ -877,7 +878,7 @@ fn push_tray_label(
         // Win32 `Shell_NotifyIconW` does not display text titles (`set_title` is a no-op on Windows).
         // Dynamically render a crisp 64×64 HiDPI count badge HICON when a profile is active.
         let badge_img = if configured && !label.is_empty() {
-            cite_track_core::share_card::render_tray_badge_rgba(total_citations, delta_30d)
+            cite_track_core::share_card::render_tray_badge_rgba(total_citations, delta_today)
                 .ok()
                 .map(|(rgba, w, h)| tauri::image::Image::new_owned(rgba, w, h))
         } else {
@@ -983,8 +984,8 @@ fn publish_snapshot_to_bridges_and_tray(app: &AppHandle, snap: &WidgetSnapshot) 
     });
 
     let tooltip = format!(
-        "{} — {} ({} 30d) · h-index {}",
-        snap.display_name, snap.formatted_total, snap.formatted_delta, snap.h_index
+        "{} — {} (+{} {}) · h-index {}",
+        snap.display_name, snap.formatted_total, snap.formatted_delta, snap.delta_label, snap.h_index
     );
     let configured = snap.target_id != "unconfigured";
     push_tray_label(
@@ -992,7 +993,7 @@ fn publish_snapshot_to_bridges_and_tray(app: &AppHandle, snap: &WidgetSnapshot) 
         snap.menu_bar_text.clone(),
         tooltip,
         snap.total_citations,
-        snap.delta_30d,
+        snap.delta_today,
         configured,
     );
 }
@@ -1442,7 +1443,7 @@ pub fn run_desktop(start_in_background: bool) {
                 if snap.target_id != "unconfigured" && !snap.menu_bar_text.is_empty() {
                     if let Ok((rgba, w, h)) = cite_track_core::share_card::render_tray_badge_rgba(
                         snap.total_citations,
-                        snap.delta_30d,
+                        snap.delta_today,
                     ) {
                         builder = builder.icon(tauri::image::Image::new_owned(rgba, w, h));
                     }
@@ -1666,6 +1667,8 @@ mod tests {
             delta_7d: 2,
             delta_30d: 6,
             formatted_delta: "+6".to_string(),
+            delta_today: 1,
+            delta_label: "since 2026-10-15".to_string(),
             h_index: 18,
             h_index_5y: 16,
             i10_index: 27,

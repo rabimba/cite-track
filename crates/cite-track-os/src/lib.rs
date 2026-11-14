@@ -84,6 +84,8 @@ mod tests {
             delta_7d: 2,
             delta_30d: 6,
             formatted_delta: "+6".to_string(),
+            delta_today: 1,
+            delta_label: "since 2026-10-15".to_string(),
             h_index: 18,
             h_index_5y: 16,
             i10_index: 27,

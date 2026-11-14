@@ -24,10 +24,10 @@ use crate::providers::{
 };
 use crate::share_card::{generate_share_card_svg, render_share_card_png};
 use crate::widget_bridge::{
-    build_widget_snapshot, default_widget_snapshot_path, format_menu_bar_label,
-    write_widget_snapshot_atomic,
+    build_widget_snapshot, default_widget_snapshot_path, delta_label_from_baseline,
+    format_menu_bar_label, write_widget_snapshot_atomic,
 };
-use chrono::{NaiveDate, Utc};
+use chrono::{Local, NaiveDate, Utc};
 use reqwest::Client;
 use std::path::Path;
 
@@ -269,7 +269,9 @@ impl CiteTrackService {
     }
 
     pub fn get_widget_snapshot(&self, reference_date: Option<NaiveDate>) -> Result<WidgetSnapshot> {
-        let ref_date = reference_date.unwrap_or_else(|| Utc::now().date_naive());
+        // Local calendar day: "today" must roll over at the user's midnight,
+        // not UTC's (which flips mid-afternoon in the Americas).
+        let ref_date = reference_date.unwrap_or_else(|| Local::now().date_naive());
         build_widget_snapshot(&self.db, ref_date)
     }
 
@@ -287,7 +289,9 @@ impl CiteTrackService {
         profile_id_override: Option<&str>,
         reference_date: Option<NaiveDate>,
     ) -> Result<DashboardState> {
-        let ref_date = reference_date.unwrap_or_else(|| Utc::now().date_naive());
+        // Local calendar day: "today" must roll over at the user's midnight,
+        // not UTC's (which flips mid-afternoon in the Americas).
+        let ref_date = reference_date.unwrap_or_else(|| Local::now().date_naive());
         let settings = self.db.get_settings()?;
         let profiles = self.db.list_profiles()?;
         let groups = self.db.list_group_summaries(ref_date)?;
@@ -311,6 +315,8 @@ impl CiteTrackService {
                 latest_snapshot: None,
                 delta_7d: 0,
                 delta_30d: 0,
+                delta_today: 0,
+                delta_label: "30d".to_string(),
                 starred_papers: Vec::new(),
                 recently_cited_papers: Vec::new(),
                 all_papers: Vec::new(),
@@ -328,9 +334,10 @@ impl CiteTrackService {
         let delta_7d = self
             .db
             .compute_profile_delta_days(&active.id, 7, ref_date)?;
-        let delta_30d = self
+        let (delta_30d, delta_30d_baseline) = self
             .db
-            .compute_profile_delta_days(&active.id, 30, ref_date)?;
+            .compute_profile_delta_days_with_baseline(&active.id, 30, ref_date)?;
+        let delta_label = delta_label_from_baseline(delta_30d_baseline);
         let all_papers = self.db.list_papers(&active.id)?;
         let starred_papers: Vec<_> = all_papers
             .iter()
@@ -354,8 +361,9 @@ impl CiteTrackService {
             .map(|s| s.total_citations)
             .unwrap_or(0);
         let h_idx = latest_snapshot.as_ref().map(|s| s.h_index).unwrap_or(0);
+        let delta_today = self.db.compute_delta_today(&active.id, ref_date)?;
         let menu_bar_label =
-            format_menu_bar_label(settings.menu_bar_format, total, delta_30d, h_idx);
+            format_menu_bar_label(settings.menu_bar_format, total, delta_today, h_idx);
 
         Ok(DashboardState {
             active_profile: Some(active),
@@ -364,6 +372,8 @@ impl CiteTrackService {
             latest_snapshot,
             delta_7d,
             delta_30d,
+            delta_today,
+            delta_label,
             starred_papers,
             recently_cited_papers,
             all_papers,
@@ -390,8 +400,17 @@ impl CiteTrackService {
             .db
             .latest_snapshot(profile_id)?
             .ok_or_else(|| CiteTrackError::Parse("No snapshot recorded yet".to_string()))?;
-        let analytics = build_profile_analytics(&self.db, profile_id, Utc::now().date_naive())?;
-        Ok(generate_share_card_svg(theme, &profile, &snap, &analytics))
+        let analytics =
+            build_profile_analytics(&self.db, profile_id, Local::now().date_naive())?;
+        let (_, baseline) = self.db.compute_profile_delta_days_with_baseline(
+            profile_id,
+            30,
+            Local::now().date_naive(),
+        )?;
+        let delta_label = delta_label_from_baseline(baseline);
+        Ok(generate_share_card_svg(
+            theme, &profile, &snap, &analytics, &delta_label,
+        ))
     }
 
     pub fn render_share_card_png_bytes(
@@ -407,8 +426,14 @@ impl CiteTrackService {
             .db
             .latest_snapshot(profile_id)?
             .ok_or_else(|| CiteTrackError::Parse("No snapshot recorded yet".to_string()))?;
-        let analytics = build_profile_analytics(&self.db, profile_id, Utc::now().date_naive())?;
-        render_share_card_png(theme, &profile, &snap, &analytics)
+        let analytics =
+            build_profile_analytics(&self.db, profile_id, Local::now().date_naive())?;
+        let today = Local::now().date_naive();
+        let (_, baseline) = self
+            .db
+            .compute_profile_delta_days_with_baseline(profile_id, 30, today)?;
+        let delta_label = delta_label_from_baseline(baseline);
+        render_share_card_png(theme, &profile, &snap, &analytics, &delta_label)
     }
 
     pub fn export_json(&self) -> Result<String> {
@@ -604,6 +629,228 @@ mod tests {
         MINI_SCHOLAR_HTML.replace("CITES", cites)
     }
 
+    // --- Today-delta semantics (`414 ↑1`) ----------------------------------
+
+    async fn today_sync_service() -> (CiteTrackService, MockServer) {
+        let mock = MockServer::start().await;
+        // NOTE: no /citations mock here — each test mounts its own scoped
+        // total so a later sync can observe a changed count.
+        Mock::given(method("GET"))
+            .and(path("/works"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({ "results": [] })))
+            .mount(&mock)
+            .await;
+        Mock::given(method("GET"))
+            .and(path("/paper/search"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({ "data": [] })))
+            .mount(&mock)
+            .await;
+        let endpoints = ProviderEndpoints {
+            scholar_base_url: mock.uri(),
+            openalex_base_url: mock.uri(),
+            s2_base_url: mock.uri(),
+            polite_pool_email: None,
+        };
+        (CiteTrackService::in_memory(endpoints).unwrap(), mock)
+    }
+
+    /// Mounts a scoped Scholar mock returning `total` citations; active until
+    /// the guard is dropped, so later scoped mocks can observe new totals.
+    async fn scholar_total(
+        mock: &MockServer,
+        total: i64,
+    ) -> wiremock::MockGuard {
+        Mock::given(method("GET"))
+            .and(path("/citations"))
+            .respond_with(
+                ResponseTemplate::new(200).set_body_string(mini_scholar_html(&total.to_string())),
+            )
+            .mount_as_scoped(mock)
+            .await
+    }
+    #[tokio::test]
+    async fn delta_today_counts_intraday_gains_across_same_day_syncs() {
+        let (svc, _mock) = today_sync_service().await;
+        svc.add_profiles_input("TODAY1").unwrap();
+        {
+            let _day1 = scholar_total(&_mock, 414).await;
+            svc.sync_all(Some("2026-11-14")).await.unwrap();
+        }
+        let today = NaiveDate::from_ymd_opt(2026, 11, 14).unwrap();
+
+        // First sync of the day fixes the day-open baseline; no claim yet.
+        assert_eq!(svc.db().compute_delta_today("TODAY1", today).unwrap(), 0);
+
+        // Same-day re-sync with a higher total must surface the intraday gain.
+        {
+            let _later = scholar_total(&_mock, 416).await;
+            svc.sync_all(Some("2026-11-14")).await.unwrap();
+        }
+        assert_eq!(svc.db().compute_delta_today("TODAY1", today).unwrap(), 2);
+    }
+
+    #[tokio::test]
+    async fn delta_today_resets_at_local_midnight_without_a_sync() {
+        let (svc, _mock) = today_sync_service().await;
+        svc.add_profiles_input("TODAY2").unwrap();
+        let _m = scholar_total(&_mock, 414).await;
+        svc.sync_all(Some("2026-11-13")).await.unwrap();
+        // No snapshot captured today (Nov 14): yesterday's gain must not linger.
+        let today = NaiveDate::from_ymd_opt(2026, 11, 14).unwrap();
+        assert_eq!(svc.db().compute_delta_today("TODAY2", today).unwrap(), 0);
+    }
+
+    #[tokio::test]
+    async fn delta_today_uses_last_prior_snapshot_after_multi_day_gap() {
+        let (svc, _mock) = today_sync_service().await;
+        svc.add_profiles_input("TODAY3").unwrap();
+        // Last sync was Nov 8 (413 in real usage); today's wake-up sync sees 414.
+        {
+            let _day_gap = scholar_total(&_mock, 413).await;
+            svc.sync_all(Some("2026-11-08")).await.unwrap();
+        }
+        {
+            let _today = scholar_total(&_mock, 414).await;
+            svc.sync_all(Some("2026-11-14")).await.unwrap();
+        }
+        let today = NaiveDate::from_ymd_opt(2026, 11, 14).unwrap();
+        // The newly discovered gain counts as today's (user's chosen semantics).
+        assert_eq!(svc.db().compute_delta_today("TODAY3", today).unwrap(), 1);
+    }
+
+    #[tokio::test]
+    async fn menu_bar_label_shows_arrow_today_gain_and_plain_total_otherwise() {
+        let (svc, _mock) = today_sync_service().await;
+        svc.add_profiles_input("TODAY4").unwrap();
+        {
+            let _day1 = scholar_total(&_mock, 413).await;
+            svc.sync_all(Some("2026-11-08")).await.unwrap();
+        }
+        {
+            let _today = scholar_total(&_mock, 414).await;
+            svc.sync_all(Some("2026-11-14")).await.unwrap();
+        }
+
+        let today = NaiveDate::from_ymd_opt(2026, 11, 14).unwrap();
+        let snap = build_widget_snapshot(svc.db(), today).unwrap();
+        assert_eq!(snap.menu_bar_text, "414 ↑1");
+
+        // Tomorrow with no sync yet: plain total, no stale delta.
+        let tomorrow = NaiveDate::from_ymd_opt(2026, 11, 15).unwrap();
+        let snap_tomorrow = build_widget_snapshot(svc.db(), tomorrow).unwrap();
+        assert_eq!(snap_tomorrow.menu_bar_text, "414");
+    }
+
+    #[tokio::test]
+    async fn delta_label_is_since_baseline_until_full_30d_window() {
+        let (svc, _mock) = today_sync_service().await;
+        svc.add_profiles_input("TODAY5").unwrap();
+        {
+            let _m1 = scholar_total(&_mock, 413).await;
+            svc.sync_all(Some("2026-10-15")).await.unwrap();
+        }
+        {
+            let _m2 = scholar_total(&_mock, 414).await;
+            svc.sync_all(Some("2026-11-06")).await.unwrap();
+        }
+
+        // Baseline Oct 15 viewed from Nov 6 is a 22-day window: not "30d".
+        let ref_short = NaiveDate::from_ymd_opt(2026, 11, 6).unwrap();
+        let (delta, baseline) = svc
+            .db()
+            .compute_profile_delta_days_with_baseline("TODAY5", 30, ref_short)
+            .unwrap();
+        assert_eq!(delta, 1);
+        assert_eq!(baseline, Some(NaiveDate::from_ymd_opt(2026, 10, 15).unwrap()));
+
+        // From Nov 14 the same baseline is exactly 30 days old: full window.
+        let ref_full = NaiveDate::from_ymd_opt(2026, 11, 14).unwrap();
+        let (delta_full, baseline_full) = svc
+            .db()
+            .compute_profile_delta_days_with_baseline("TODAY5", 30, ref_full)
+            .unwrap();
+        assert_eq!(delta_full, 1);
+        assert_eq!(baseline_full, None, "true 30-day baseline must not be labeled 'since'");
+    }
+
+    #[tokio::test]
+    async fn widget_snapshot_carries_delta_today_and_honest_delta_label() {
+        let (svc, _mock) = today_sync_service().await;
+        svc.add_profiles_input("TODAY6").unwrap();
+        {
+            let _m1 = scholar_total(&_mock, 413).await;
+            svc.sync_all(Some("2026-10-15")).await.unwrap();
+        }
+        {
+            let _m2 = scholar_total(&_mock, 414).await;
+            svc.sync_all(Some("2026-11-06")).await.unwrap();
+        }
+
+        let ref_date = NaiveDate::from_ymd_opt(2026, 11, 6).unwrap();
+        let snap = build_widget_snapshot(svc.db(), ref_date).unwrap();
+        // The Nov 6 sync itself is today's snapshot: 414 vs the day-open
+        // baseline of 413 (Oct 15's total) = +1 today.
+        assert_eq!(snap.delta_today, 1);
+        assert_eq!(snap.delta_label, "since 2026-10-15");
+
+        let state = svc
+            .get_dashboard_state(Some("TODAY6"), Some(ref_date))
+            .unwrap();
+        assert_eq!(state.delta_today, 1);
+        assert_eq!(state.delta_label, "since 2026-10-15");
+    }
+
+    #[test]
+    fn legacy_v1_database_is_migrated_to_support_delta_today() {
+        // Simulate a pre-migration database: schema v1 without day_open_citations.
+        let dir = tempfile::tempdir().unwrap();
+        let db_path = dir.path().join("legacy.db");
+        {
+            let conn = rusqlite::Connection::open(&db_path).unwrap();
+            conn.execute_batch(
+                "CREATE TABLE profiles (
+                    id TEXT PRIMARY KEY, display_name TEXT NOT NULL, affiliation TEXT NOT NULL DEFAULT '',
+                    avatar_url TEXT, scholar_url TEXT NOT NULL, openalex_author_id TEXT, s2_author_id TEXT,
+                    orcid TEXT, is_primary INTEGER NOT NULL DEFAULT 0, created_at TEXT NOT NULL, last_synced_at TEXT);
+                 CREATE TABLE snapshots (
+                    id INTEGER PRIMARY KEY AUTOINCREMENT,
+                    profile_id TEXT NOT NULL REFERENCES profiles(id) ON DELETE CASCADE,
+                    captured_date TEXT NOT NULL, captured_at TEXT NOT NULL,
+                    is_year_snapshot INTEGER NOT NULL DEFAULT 0,
+                    total_citations INTEGER NOT NULL, total_citations_5y INTEGER NOT NULL DEFAULT 0,
+                    h_index INTEGER NOT NULL, h_index_5y INTEGER NOT NULL DEFAULT 0,
+                    i10_index INTEGER NOT NULL, i10_index_5y INTEGER NOT NULL DEFAULT 0,
+                    yearly_counts_json TEXT NOT NULL DEFAULT '{}',
+                    UNIQUE(profile_id, captured_date, is_year_snapshot));
+                 CREATE TABLE app_settings (key TEXT PRIMARY KEY, value_json TEXT NOT NULL);
+                 PRAGMA user_version = 1;",
+            )
+            .unwrap();
+            conn.execute(
+                "INSERT INTO profiles (id, display_name, scholar_url, is_primary, created_at)
+                 VALUES ('LEG1', 'Legacy User', 'https://scholar.google.com/citations?user=LEG1', 1, '2026-01-01')",
+                [],
+            )
+            .unwrap();
+            conn.execute(
+                "INSERT INTO snapshots (profile_id, captured_date, captured_at, is_year_snapshot, total_citations, h_index, i10_index)
+                 VALUES ('LEG1', '2026-11-08', '2026-11-08T12:00:00+00:00', 0, 413, 11, 16)",
+                [],
+            )
+            .unwrap();
+        }
+        // Opening must migrate the schema in place without data loss...
+        let db = Database::open(&db_path).unwrap();
+        // ...and the legacy row must still read (fallback: no day_open).
+        assert_eq!(
+            db.compute_delta_today("LEG1", NaiveDate::from_ymd_opt(2026, 11, 8).unwrap())
+                .unwrap(),
+            0
+        );
+        let latest = db.latest_snapshot("LEG1").unwrap().unwrap();
+        assert_eq!(latest.total_citations, 413);
+    }
+
     #[test]
     fn unicode_titles_survive_normalization_and_group_dedup() {
         let t1 = "量子コンピューティングによる暗号解析";
@@ -750,7 +997,7 @@ mod tests {
         let v: i64 = probe
             .query_row("PRAGMA user_version", [], |r| r.get(0))
             .unwrap();
-        assert_eq!(v, 1, "fresh DB must carry schema user_version 1");
+        assert_eq!(v, 2, "fresh DB must carry schema user_version 2");
         drop(probe);
         drop(db);
 
@@ -1343,7 +1590,9 @@ mod tests {
             .get_dashboard_state(Some("ADA01"), Some(ref_day2))
             .unwrap();
         assert_eq!(state2.delta_30d, 7);
-        assert_eq!(state2.menu_bar_label, "105 +7");
+        // Day-2 sync IS today's snapshot: +7 since the day-open baseline
+        // (Day 1's 98) renders with the arrow, not a stale 30-day number.
+        assert_eq!(state2.menu_bar_label, "105 ↑7");
 
         let analytics = state2.analytics.unwrap();
         // Verify OpenAlex + S2 fused citing works & self-citation detection!

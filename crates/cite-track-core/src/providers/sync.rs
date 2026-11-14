@@ -5,6 +5,7 @@ use crate::providers::{
     openalex::enrich_paper_via_openalex, scholar::fetch_scholar_profile,
     semantic_scholar::enrich_paper_via_s2,
 };
+use chrono::Local;
 use chrono::Utc;
 use reqwest::Client;
 use std::collections::HashMap;
@@ -31,9 +32,11 @@ pub async fn sync_profile_with_date(
 ) -> Result<SyncReport> {
     let settings = db.get_settings()?;
     let now = Utc::now();
+    // Snapshots bucket by the *local* calendar day so "citations gained
+    // today" rolls over at the user's midnight, not UTC's.
     let captured_date = override_date
         .map(|d| d.to_string())
-        .unwrap_or_else(|| now.format("%Y-%m-%d").to_string());
+        .unwrap_or_else(|| Local::now().date_naive().format("%Y-%m-%d").to_string());
     let captured_at = now.to_rfc3339();
 
     let prev_snapshot = db.latest_snapshot(profile_id)?;

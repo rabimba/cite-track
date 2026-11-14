@@ -14,7 +14,9 @@ const SCHEMA_SQL: &str = include_str!("../migrations/schema.sql");
 /// Current logical schema version, persisted via `PRAGMA user_version`.
 /// Bump when the schema changes; databases written by a *newer* version
 /// (higher `user_version`) are rejected at open time.
-const SCHEMA_USER_VERSION: i64 = 1;
+///
+/// v2: `snapshots.day_open_citations` (today-delta support, local-day rollups).
+const SCHEMA_USER_VERSION: i64 = 2;
 
 #[derive(Clone)]
 pub struct Database {
@@ -29,6 +31,32 @@ fn recover_conn(
     poisoned: std::sync::PoisonError<std::sync::MutexGuard<'_, Connection>>,
 ) -> std::sync::MutexGuard<'_, Connection> {
     poisoned.into_inner()
+}
+
+/// In-place schema migrations. Each step must be idempotent-safe for the
+/// version it upgrades *from*; `schema.sql` covers fresh installs, so only
+/// version gaps get ALTERs here.
+fn migrate(conn: &Connection, from: i64, to: i64) -> Result<()> {
+    if from < 2 && to >= 2 {
+        // v1 → v2: add snapshots.day_open_citations. Skip when a fresh v2
+        // schema.sql already created the column (existing_version == 0 with
+        // an empty database never reaches here, but be defensive anyway).
+        let has_column: bool = conn
+            .query_row(
+                "SELECT COUNT(*) FROM pragma_table_info('snapshots')
+                 WHERE name = 'day_open_citations'",
+                [],
+                |r| r.get::<_, i64>(0),
+            )
+            .map(|n| n > 0)
+            .unwrap_or(false);
+        if !has_column {
+            conn.execute_batch(
+                "ALTER TABLE snapshots ADD COLUMN day_open_citations INTEGER;",
+            )?;
+        }
+    }
+    Ok(())
 }
 
 impl Database {
@@ -71,6 +99,7 @@ impl Database {
         )?;
         conn.execute_batch(SCHEMA_SQL)?;
         if existing_version < SCHEMA_USER_VERSION {
+            migrate(&conn, existing_version, SCHEMA_USER_VERSION)?;
             conn.pragma_update(None, "user_version", SCHEMA_USER_VERSION)?;
         }
         Ok(Self {
@@ -397,6 +426,25 @@ impl Database {
         let mut conn = self.conn.lock().unwrap_or_else(recover_conn);
         let tx = conn.transaction()?;
 
+        // Day-open baseline: the first snapshot recorded for a given local
+        // calendar day fixes `day_open_citations` at the previous snapshot's
+        // total (or, on a first-ever sync, at the synced total — no earlier
+        // baseline is knowable). Same-day re-syncs preserve it via COALESCE,
+        // so the day's gain accumulates honestly without double counting.
+        let day_open_citations: Option<i64> = if snapshot.is_year_snapshot {
+            None
+        } else {
+            tx.query_row(
+                "SELECT total_citations FROM snapshots
+                 WHERE profile_id = ?1 AND is_year_snapshot = 0 AND captured_date < ?2
+                 ORDER BY captured_date DESC, id DESC LIMIT 1",
+                params![snapshot.profile_id, snapshot.captured_date],
+                |r| r.get::<_, i64>(0),
+            )
+            .optional()?
+            .or(Some(snapshot.total_citations))
+        };
+
         // Previous snapshot's per-paper counts (excluding the same captured_date + year flag)
         let prev_snapshot_id: Option<i64> = tx
             .query_row(
@@ -431,8 +479,8 @@ impl Database {
             "INSERT INTO snapshots (
                 profile_id, captured_date, captured_at, is_year_snapshot,
                 total_citations, total_citations_5y, h_index, h_index_5y,
-                i10_index, i10_index_5y, yearly_counts_json
-             ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11)
+                i10_index, i10_index_5y, yearly_counts_json, day_open_citations
+             ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12)
              ON CONFLICT(profile_id, captured_date, is_year_snapshot) DO UPDATE SET
                 captured_at = excluded.captured_at,
                 total_citations = excluded.total_citations,
@@ -441,7 +489,8 @@ impl Database {
                 h_index_5y = excluded.h_index_5y,
                 i10_index = excluded.i10_index,
                 i10_index_5y = excluded.i10_index_5y,
-                yearly_counts_json = excluded.yearly_counts_json",
+                yearly_counts_json = excluded.yearly_counts_json,
+                day_open_citations = COALESCE(snapshots.day_open_citations, excluded.day_open_citations)",
             params![
                 snapshot.profile_id,
                 snapshot.captured_date,
@@ -454,6 +503,7 @@ impl Database {
                 snapshot.i10_index,
                 snapshot.i10_index_5y,
                 yearly_json,
+                day_open_citations,
             ],
         )?;
 
@@ -752,6 +802,108 @@ impl Database {
         };
 
         Ok(latest.total_citations - baseline_count)
+    }
+
+    /// Citations gained **today** (the given local calendar date), per profile.
+    ///
+    /// - No snapshot exists for `today` → `0` (the count already rolled over
+    ///   at local midnight: yesterday's gain must not linger).
+    /// - Today's snapshot stores `day_open_citations` (the pre-day baseline,
+    ///   fixed at the first sync of the day) → `total - day_open`, so
+    ///   same-day re-syncs surface intraday gains without double counting.
+    /// - Legacy rows predating `day_open_citations` fall back to the most
+    ///   recent prior-day snapshot's total.
+    pub fn compute_delta_today(&self, profile_id: &str, today: NaiveDate) -> Result<i64> {
+        let today_str = today.format("%Y-%m-%d").to_string();
+        let conn = self.conn.lock().unwrap_or_else(recover_conn);
+        let row: Option<(i64, Option<i64>)> = conn
+            .query_row(
+                "SELECT total_citations, day_open_citations FROM snapshots
+                 WHERE profile_id = ?1 AND is_year_snapshot = 0 AND captured_date = ?2
+                 ORDER BY id DESC LIMIT 1",
+                params![profile_id, today_str],
+                |r| Ok((r.get(0)?, r.get(1)?)),
+            )
+            .optional()?;
+        let Some((total, day_open)) = row else {
+            return Ok(0);
+        };
+        let baseline = match day_open {
+            Some(open) => open,
+            None => {
+                // Legacy row without day_open: fall back to prior-day total.
+                conn.query_row(
+                    "SELECT total_citations FROM snapshots
+                     WHERE profile_id = ?1 AND is_year_snapshot = 0 AND captured_date < ?2
+                     ORDER BY captured_date DESC, id DESC LIMIT 1",
+                    params![profile_id, today_str],
+                    |r| r.get::<_, i64>(0),
+                )
+                .optional()?
+                .unwrap_or(total)
+            }
+        };
+        Ok(total - baseline)
+    }
+
+    /// Delta over `days` ending at `reference_date`, plus the exact baseline
+    /// snapshot date used. `None` baseline means a true full-window delta
+    /// (surfaces may label it `30d`); `Some(date)` means history does not yet
+    /// span the window and surfaces must label it `since date` instead.
+    pub fn compute_profile_delta_days_with_baseline(
+        &self,
+        profile_id: &str,
+        days: i64,
+        reference_date: NaiveDate,
+    ) -> Result<(i64, Option<NaiveDate>)> {
+        let latest = self.latest_snapshot(profile_id)?;
+        let Some(latest) = latest else {
+            return Ok((0, None));
+        };
+        let cutoff = (reference_date - Duration::days(days))
+            .format("%Y-%m-%d")
+            .to_string();
+        let conn = self.conn.lock().unwrap_or_else(recover_conn);
+        let baseline: Option<(i64, String)> = conn
+            .query_row(
+                "SELECT total_citations, captured_date FROM snapshots
+                 WHERE profile_id = ?1 AND is_year_snapshot = 0 AND captured_date <= ?2
+                 ORDER BY captured_date DESC, id DESC LIMIT 1",
+                params![profile_id, cutoff],
+                |r| Ok((r.get(0)?, r.get(1)?)),
+            )
+            .optional()?;
+        let (baseline_count, baseline_date) = match baseline {
+            Some(row) => row,
+            None => {
+                let fallback: Option<(i64, String)> = conn
+                    .query_row(
+                        "SELECT total_citations, captured_date FROM snapshots
+                         WHERE profile_id = ?1 AND is_year_snapshot = 0
+                         ORDER BY captured_date ASC, id ASC LIMIT 1",
+                        params![profile_id],
+                        |r| Ok((r.get(0)?, r.get(1)?)),
+                    )
+                    .optional()?;
+                match fallback {
+                    Some(row) => row,
+                    None => return Ok((0, None)),
+                }
+            }
+        };
+        let baseline_date = NaiveDate::parse_from_str(&baseline_date, "%Y-%m-%d").ok();
+        let full_window = baseline_date
+            .map(|d| (reference_date - d).num_days() >= days)
+            .unwrap_or(false);
+        let delta = latest.total_citations - baseline_count;
+        Ok((
+            delta,
+            if full_window {
+                None
+            } else {
+                baseline_date
+            },
+        ))
     }
 
     pub fn compute_paper_deltas_since(

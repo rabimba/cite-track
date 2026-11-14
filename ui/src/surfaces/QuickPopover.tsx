@@ -125,7 +125,8 @@ export const QuickPopover: React.FC<{
                 {(snap?.total_citations ?? 0).toLocaleString()}
                 {!tmState && (
                   <span className="delta-pill">
-                    {dashboard.delta_30d >= 0 ? `+${dashboard.delta_30d}` : dashboard.delta_30d} 30d
+                    {dashboard.delta_30d >= 0 ? `+${dashboard.delta_30d}` : dashboard.delta_30d}{' '}
+                    {dashboard.delta_label || '30d'}
                   </span>
                 )}
               </div>

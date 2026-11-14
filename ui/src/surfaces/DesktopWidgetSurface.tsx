@@ -446,7 +446,7 @@ export const DesktopWidgetSurface: React.FC<{
           <>
             {renderCardHeader(
               `${snapshot.current_year_label || 'Current Year'} Velocity`,
-              `${snapshot.formatted_delta} 30d`,
+              `${snapshot.formatted_delta} ${snapshot.delta_label || '30d'}`,
             )}
 
             <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', gap: 10 }}>
@@ -466,7 +466,7 @@ export const DesktopWidgetSurface: React.FC<{
               <span className="widget-stat-chip">
                 7d {snapshot.delta_7d >= 0 ? `+${snapshot.delta_7d}` : snapshot.delta_7d}
               </span>
-              <span className="widget-stat-chip">30d {snapshot.formatted_delta}</span>
+              
               <span className="widget-stat-chip">Total {snapshot.formatted_total}</span>
             </div>
 

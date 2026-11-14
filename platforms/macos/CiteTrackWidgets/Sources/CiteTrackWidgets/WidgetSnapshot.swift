@@ -38,6 +38,10 @@ public struct WidgetSnapshot: Codable, Equatable, Sendable {
     public let delta7d: Int64
     public let delta30d: Int64
     public let formattedDelta: String
+    /// Citations gained today (local day); nil on legacy pre-v2 payloads.
+    public var deltaToday: Int64?
+    /// `"30d"` once a true 30-day baseline exists, else `"since YYYY-MM-DD"`.
+    public var deltaLabel: String?
     public let hIndex: Int64
     public var hIndex5y: Int64?
     public let i10Index: Int64
@@ -67,6 +71,8 @@ public struct WidgetSnapshot: Codable, Equatable, Sendable {
         case delta7d = "delta_7d"
         case delta30d = "delta_30d"
         case formattedDelta = "formatted_delta"
+        case deltaToday = "delta_today"
+        case deltaLabel = "delta_label"
         case hIndex = "h_index"
         case hIndex5y = "h_index_5y"
         case i10Index = "i10_index"
