@@ -22,31 +22,39 @@ CiteTrack pairs polite Google Scholar tracking in local SQLite with **OpenAlex**
 
 ## Direct Installation (End Users)
 
-### Linux (Ubuntu / Debian `.deb`, Portable `.tar.gz`, or GNOME Extension)
+One unified installer per OS family — it downloads the latest prebuilt release (SHA256-verified), installs, and launches:
+
+### macOS / Linux (one line)
 
 ```bash
-# Option A: Debian / Ubuntu / Pop!_OS / Mint (.deb installer)
-sudo apt install ./citetrack_0.1.0_amd64.deb
-
-# Option B: Any Linux distro without sudo (Fedora, Arch, openSUSE, Ubuntu)
-tar -xzf citetrack-0.1.0-linux-x86_64.tar.gz
-./citetrack-0.1.0-linux-x86_64/install.sh
-
-# Option C: One-line installer from GitHub Releases
-curl -fsSL https://raw.githubusercontent.com/rabimba/cite-track/main/scripts/get-citetrack.sh | bash
-
-# Optional: Install standalone GNOME 45–48 Shell Extension
-gnome-extensions install --force citetrack@citetrack.org.shell-extension.zip
+curl -fsSL https://raw.githubusercontent.com/rabimba/cite-track/main/install.sh | bash
 ```
 
-### macOS (Sonoma 14+ / Sequoia 15+)
+- **macOS**: installs `CiteTrack.app` to `/Applications` (with the WidgetKit desktop-widget extension embedded), links the `citetrack` CLI into `~/.local/bin`, clears the Gatekeeper quarantine, and launches in menu bar mode.
+- **Linux**: installs binaries + desktop entry + GNOME extension / KDE plasmoid into `~/.local` (no sudo needed). Debian/Ubuntu users can alternatively grab the `.deb` from the release page.
 
-1. Open **`CiteTrack_0.1.0_macos.dmg`** and drag **CiteTrack.app** into `/Applications` (or run the one-line installer above to install both `CiteTrack.app` and `~/.local/bin/citetrack`).
+### Windows 11 (x64 & ARM64, one line in PowerShell)
 
-### Windows 11 (x64 & ARM64)
+```powershell
+irm https://raw.githubusercontent.com/rabimba/cite-track/main/install.ps1 | iex
+```
 
-1. **Intel / AMD (x64)**: Run **`CiteTrack_0.1.0_windows_x64-setup.exe`** (NSIS wizard) or **`CiteTrack_0.1.0_windows_x64.msi`** (MSI installer), or extract `citetrack-0.1.0-windows-x86_64.zip`.
-2. **Snapdragon / Windows on ARM (ARM64)**: Run **`CiteTrack_0.1.0_windows_arm64-setup.exe`** (native `aarch64-pc-windows-msvc` NSIS wizard), or extract `citetrack-0.1.0-windows-arm64.zip`.
+Installs to `%LOCALAPPDATA%\Programs\CiteTrack`, adds it to your user `PATH`, and creates a Start Menu shortcut. Windows users inside Git Bash/WSL can also run `install.sh` — it delegates automatically.
+
+### Installer options (both `install.sh` and `install.ps1`)
+
+```bash
+./install.sh                      # inside a repo checkout: release if published, else build from source
+./install.sh --release --version v0.1.0   # pin a release
+./install.sh --from-source        # build locally (rustup + node required)
+./install.sh --uninstall          # remove binaries (your SQLite data is preserved)
+```
+
+### Optional: standalone GNOME 45–48 Shell Extension
+
+```bash
+gnome-extensions install --force citetrack@citetrack.org.shell-extension.zip
+```
 
 ---
 
