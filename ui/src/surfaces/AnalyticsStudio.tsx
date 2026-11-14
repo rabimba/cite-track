@@ -585,7 +585,8 @@ export const AnalyticsStudio: React.FC<{
                           <div className="tnum" style={{ fontSize: 22, fontWeight: 800 }}>
                             {gs.total_citations.toLocaleString()}{' '}
                             <span className="delta-pill">
-                              {gs.delta_30d >= 0 ? `+${gs.delta_30d}` : gs.delta_30d} 30d
+                              {gs.delta_30d >= 0 ? `+${gs.delta_30d}` : gs.delta_30d}{' '}
+                              {gs.delta_label || '30d'}
                             </span>
                           </div>
                           <div style={{ fontSize: 12, color: 'var(--fg-secondary)' }}>
@@ -611,7 +612,7 @@ export const AnalyticsStudio: React.FC<{
                       </div>
                     </div>
                   </div>
-                  <TopicMomentumTreemap topics={analytics.topic_momentum} />
+                  <TopicMomentumTreemap topics={analytics.topic_momentum} deltaLabel={analytics.delta_label} />
                 </div>
 
                 <div className="card">
@@ -632,8 +633,10 @@ export const AnalyticsStudio: React.FC<{
                             {tm.total_citations.toLocaleString()} cites ({tm.share_pct}%)
                           </div>
                           <div style={{ fontSize: 12, color: 'var(--emerald-text)', fontWeight: 700 }}>
-                            30d: {tm.delta_30d >= 0 ? `+${tm.delta_30d}` : tm.delta_30d} &nbsp;·&nbsp; 90d:{' '}
-                            {tm.delta_90d >= 0 ? `+${tm.delta_90d}` : tm.delta_90d}
+                            {tm.delta_30d >= 0 ? `+${tm.delta_30d}` : tm.delta_30d}{' '}
+                            {dashboard.analytics?.delta_label || '30d'} &nbsp;·&nbsp;{' '}
+                            {tm.delta_90d >= 0 ? `+${tm.delta_90d}` : tm.delta_90d}{' '}
+                            {dashboard.analytics?.delta_label_90d || '90d'}
                           </div>
                         </div>
                       </div>

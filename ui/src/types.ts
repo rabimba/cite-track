@@ -49,6 +49,7 @@ export interface GroupSummary {
   group: ProfileGroup;
   total_citations: number;
   delta_30d: number;
+  delta_label?: string;
   combined_h_index: number;
   unique_papers_count: number;
   member_count: number;
@@ -183,6 +184,8 @@ export interface CitationAnalytics {
   delta_7d: number;
   delta_30d: number;
   delta_90d: number;
+  delta_label?: string;
+  delta_label_90d?: string;
   yearly_counts: Record<string, number>;
   h_index_plan: HIndexMilestonePlan;
   topic_momentum: TopicMomentum[];
@@ -199,6 +202,8 @@ export interface TimeMachinePoint {
   total_citations: number;
   h_index: number;
   i10_index: number;
+  delta_label_30d?: string | null;
+  delta_label_90d?: string | null;
 }
 
 export interface TimeMachineState {

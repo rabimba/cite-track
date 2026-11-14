@@ -375,9 +375,18 @@ impl Database {
         for group in groups {
             let mut all_papers: Vec<Paper> = Vec::new();
             let mut delta_sum = 0i64;
+            // Conservative label: the oldest member baseline wins, so a group
+            // is never labeled `30d` while any member's history is younger.
+            let mut oldest_baseline: Option<NaiveDate> = None;
             for pid in &group.member_profile_ids {
                 all_papers.extend(self.list_papers(pid)?);
                 delta_sum += self.compute_profile_delta_days(pid, 30, reference_date)?;
+                let (_, baseline) = self
+                    .compute_profile_delta_days_with_baseline(pid, 30, reference_date)?;
+                if let Some(b) = baseline {
+                    oldest_baseline =
+                        Some(oldest_baseline.map_or(b, |cur: NaiveDate| cur.min(b)));
+                }
             }
 
             let effective_counts: Vec<i64> = if group.deduplicate_shared_papers {
@@ -410,6 +419,7 @@ impl Database {
                 group,
                 total_citations,
                 delta_30d: delta_sum,
+                delta_label: crate::widget_bridge::delta_label_from_baseline(oldest_baseline),
                 combined_h_index,
                 unique_papers_count,
                 member_count,
@@ -723,8 +733,49 @@ impl Database {
                 total_citations: s.total_citations,
                 h_index: s.h_index,
                 i10_index: s.i10_index,
+                delta_label_30d: None,
+                delta_label_90d: None,
             })
             .collect())
+    }
+
+    /// Time-machine points with honest per-point delta labels: each point's
+    /// baseline depends on the history that existed *at that date*, so the
+    /// labels are computed with the point's own captured date as reference.
+    pub fn list_time_machine_points_with_labels(
+        &self,
+        profile_id: &str,
+        reference_date: NaiveDate,
+    ) -> Result<Vec<TimeMachinePoint>> {
+        let snaps = self.list_snapshots(profile_id)?;
+        let mut out = Vec::with_capacity(snaps.len());
+        for s in snaps {
+            let (label_30d, label_90d) = if s.is_year_snapshot {
+                (None, None)
+            } else {
+                let point_date =
+                    NaiveDate::parse_from_str(&s.captured_date, "%Y-%m-%d").unwrap_or(reference_date);
+                let (_, base30) = self
+                    .compute_profile_delta_days_with_baseline(profile_id, 30, point_date)?;
+                let (_, base90) = self
+                    .compute_profile_delta_days_with_baseline(profile_id, 90, point_date)?;
+                (
+                    Some(crate::widget_bridge::delta_label_from_baseline(base30)),
+                    Some(crate::widget_bridge::delta_label_from_baseline(base90)),
+                )
+            };
+            out.push(TimeMachinePoint {
+                snapshot_id: s.id,
+                captured_date: s.captured_date,
+                is_year_snapshot: s.is_year_snapshot,
+                total_citations: s.total_citations,
+                h_index: s.h_index,
+                i10_index: s.i10_index,
+                delta_label_30d: label_30d,
+                delta_label_90d: label_90d,
+            });
+        }
+        Ok(out)
     }
 
     pub fn get_time_machine_state(&self, snapshot_id: i64) -> Result<Option<TimeMachineState>> {

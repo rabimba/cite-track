@@ -800,9 +800,124 @@ mod tests {
         assert_eq!(state.delta_label, "since 2026-10-15");
     }
 
+    // --- Gap fixes: honest delta labels on groups, time machine, topics ---
+
     #[test]
-    fn legacy_v1_database_is_migrated_to_support_delta_today() {
-        // Simulate a pre-migration database: schema v1 without day_open_citations.
+    fn group_summary_carries_honest_delta_label() {
+        let db = Database::open_in_memory().unwrap();
+        db.upsert_profile(&stub_profile("G1")).unwrap();
+        db.upsert_profile(&stub_profile("G2")).unwrap();
+        // G1 has a 30-day-old baseline; G2 only 5 days of history.
+        db.record_snapshot_and_papers(
+            &stub_snapshot("G1", "2026-10-15", 100, &[]),
+            &[],
+        )
+        .unwrap();
+        db.record_snapshot_and_papers(
+            &stub_snapshot("G1", "2026-11-14", 105, &[]),
+            &[],
+        )
+        .unwrap();
+        db.record_snapshot_and_papers(
+            &stub_snapshot("G2", "2026-11-09", 50, &[]),
+            &[],
+        )
+        .unwrap();
+        db.record_snapshot_and_papers(
+            &stub_snapshot("G2", "2026-11-14", 52, &[]),
+            &[],
+        )
+        .unwrap();
+        db.upsert_group(&ProfileGroup {
+            id: "grp1".to_string(),
+            name: "Gap Lab".to_string(),
+            deduplicate_shared_papers: false,
+            member_profile_ids: vec!["G1".to_string(), "G2".to_string()],
+            created_at: "2026-11-01T00:00:00+00:00".to_string(),
+        })
+        .unwrap();
+
+        let ref_date = NaiveDate::from_ymd_opt(2026, 11, 14).unwrap();
+        let summaries = db.list_group_summaries(ref_date).unwrap();
+        assert_eq!(summaries.len(), 1);
+        // G1's delta is a true 30d, but the conservative group rule takes the
+        // OLDEST member baseline: G2's 5-day history must label the group.
+        assert_eq!(summaries[0].delta_label, "since 2026-11-09");
+
+        // With only the full-window member, the label is a clean 30d.
+        db.upsert_group(&ProfileGroup {
+            id: "grp2".to_string(),
+            name: "Full Lab".to_string(),
+            deduplicate_shared_papers: false,
+            member_profile_ids: vec!["G1".to_string()],
+            created_at: "2026-11-01T00:00:00+00:00".to_string(),
+        })
+        .unwrap();
+        let summaries = db.list_group_summaries(ref_date).unwrap();
+        let full = summaries.iter().find(|s| s.group.id == "grp2").unwrap();
+        assert_eq!(full.delta_label, "30d");
+    }
+
+    #[test]
+    fn time_machine_points_carry_delta_labels() {
+        let db = Database::open_in_memory().unwrap();
+        db.upsert_profile(&stub_profile("TM1")).unwrap();
+        db.record_snapshot_and_papers(
+            &stub_snapshot("TM1", "2026-10-15", 100, &[]),
+            &[],
+        )
+        .unwrap();
+        db.record_snapshot_and_papers(
+            &stub_snapshot("TM1", "2026-11-06", 104, &[]),
+            &[],
+        )
+        .unwrap();
+
+        let ref_date = NaiveDate::from_ymd_opt(2026, 11, 6).unwrap();
+        let pts = db
+            .list_time_machine_points_with_labels("TM1", ref_date)
+            .unwrap();
+        let day2 = pts
+            .iter()
+            .find(|p| p.captured_date == "2026-11-06")
+            .expect("day-2 point");
+        // At Nov 6 the only baseline is Oct 15: a 22-day window, not 30d.
+        assert_eq!(day2.delta_label_30d.as_deref(), Some("since 2026-10-15"));
+        // From a later reference date the point's label must be STABLE: the
+        // delta describes the window that existed at that captured date, not
+        // the viewer's today (scrubbing history must not rewrite the past).
+        let ref_full = NaiveDate::from_ymd_opt(2026, 11, 14).unwrap();
+        let pts = db
+            .list_time_machine_points_with_labels("TM1", ref_full)
+            .unwrap();
+        let day2 = pts
+            .iter()
+            .find(|p| p.captured_date == "2026-11-06")
+            .expect("day-2 point");
+        assert_eq!(day2.delta_label_30d.as_deref(), Some("since 2026-10-15"));
+    }
+
+    #[test]
+    fn analytics_carries_honest_delta_label() {
+        let db = Database::open_in_memory().unwrap();
+        db.upsert_profile(&stub_profile("AN1")).unwrap();
+        db.record_snapshot_and_papers(
+            &stub_snapshot("AN1", "2026-11-09", 100, &[]),
+            &[],
+        )
+        .unwrap();
+        db.record_snapshot_and_papers(
+            &stub_snapshot("AN1", "2026-11-14", 103, &[]),
+            &[],
+        )
+        .unwrap();
+        let ref_date = NaiveDate::from_ymd_opt(2026, 11, 14).unwrap();
+        let analytics = build_profile_analytics(&db, "AN1", ref_date).unwrap();
+        assert_eq!(analytics.delta_label, "since 2026-11-09");
+    }
+
+    #[test]
+    fn legacy_v1_database_is_migrated_to_support_delta_today() {        // Simulate a pre-migration database: schema v1 without day_open_citations.
         let dir = tempfile::tempdir().unwrap();
         let db_path = dir.path().join("legacy.db");
         {
