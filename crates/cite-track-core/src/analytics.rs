@@ -164,6 +164,12 @@ pub fn build_profile_analytics(
     let delta_7d = db.compute_profile_delta_days(profile_id, 7, reference_date)?;
     let delta_30d = db.compute_profile_delta_days(profile_id, 30, reference_date)?;
     let delta_90d = db.compute_profile_delta_days(profile_id, 90, reference_date)?;
+    let (_, delta_30d_baseline) =
+        db.compute_profile_delta_days_with_baseline(profile_id, 30, reference_date)?;
+    let delta_label = crate::widget_bridge::delta_label_from_baseline(delta_30d_baseline);
+    let (_, delta_90d_baseline) =
+        db.compute_profile_delta_days_with_baseline(profile_id, 90, reference_date)?;
+    let delta_label_90d = crate::widget_bridge::delta_label_from_baseline(delta_90d_baseline);
 
     let paper_deltas_30d = db.compute_paper_deltas_since(profile_id, 30, reference_date)?;
     let paper_deltas_90d = db.compute_paper_deltas_since(profile_id, 90, reference_date)?;
@@ -332,6 +338,8 @@ pub fn build_profile_analytics(
         delta_7d,
         delta_30d,
         delta_90d,
+        delta_label,
+        delta_label_90d,
         yearly_counts: latest_snap.map(|s| s.yearly_counts).unwrap_or_default(),
         h_index_plan,
         topic_momentum,

@@ -135,6 +135,10 @@ pub struct GroupSummary {
     pub group: ProfileGroup,
     pub total_citations: i64,
     pub delta_30d: i64,
+    /// Conservative group label: `30d` only when EVERY member's history
+    /// spans the full window; otherwise `since <oldest member baseline>`.
+    #[serde(default)]
+    pub delta_label: String,
     pub combined_h_index: i64,
     pub unique_papers_count: usize,
     pub member_count: usize,
@@ -284,6 +288,13 @@ pub struct CitationAnalytics {
     pub delta_7d: i64,
     pub delta_30d: i64,
     pub delta_90d: i64,
+    /// Honest label for the 30d delta (`"30d"` once a true 30-day baseline
+    /// exists, otherwise `"since YYYY-MM-DD"`).
+    #[serde(default)]
+    pub delta_label: String,
+    /// Same for the 90d delta.
+    #[serde(default)]
+    pub delta_label_90d: String,
     pub yearly_counts: BTreeMap<String, i64>,
     pub h_index_plan: HIndexMilestonePlan,
     pub topic_momentum: Vec<TopicMomentum>,
@@ -301,6 +312,13 @@ pub struct TimeMachinePoint {
     pub total_citations: i64,
     pub h_index: i64,
     pub i10_index: i64,
+    /// Honest label for this point's 30d delta at its captured date
+    /// (`"30d"` or `"since YYYY-MM-DD"`); `None` for year snapshots.
+    #[serde(default)]
+    pub delta_label_30d: Option<String>,
+    /// Same for this point's 90d delta.
+    #[serde(default)]
+    pub delta_label_90d: Option<String>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
@@ -317,6 +335,14 @@ pub struct DashboardState {
     pub latest_snapshot: Option<Snapshot>,
     pub delta_7d: i64,
     pub delta_30d: i64,
+    /// Citations gained today (local calendar day). 0 when no snapshot has
+    /// been captured today yet — the daily count auto-resets at midnight.
+    #[serde(default)]
+    pub delta_today: i64,
+    /// Honest label for the multi-day delta: `"30d"` once a true 30-day
+    /// baseline exists, otherwise `"since YYYY-MM-DD"`.
+    #[serde(default)]
+    pub delta_label: String,
     pub starred_papers: Vec<Paper>,
     pub recently_cited_papers: Vec<Paper>,
     pub all_papers: Vec<Paper>,
@@ -364,6 +390,12 @@ pub struct WidgetSnapshot {
     pub delta_7d: i64,
     pub delta_30d: i64,
     pub formatted_delta: String,
+    /// Citations gained today (local calendar day); 0 before today's first sync.
+    #[serde(default)]
+    pub delta_today: i64,
+    /// `"30d"` when a true 30-day baseline exists, else `"since YYYY-MM-DD"`.
+    #[serde(default)]
+    pub delta_label: String,
     pub h_index: i64,
     #[serde(default)]
     pub h_index_5y: i64,

@@ -14,7 +14,7 @@ package-all:
 	./scripts/package-release.sh --with-windows-cross
 
 install-local:
-	./scripts/install-local-linux.sh
+	./install.sh --from-source
 
 test-core:
 	cargo test --workspace

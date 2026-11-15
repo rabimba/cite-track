@@ -1,4 +1,4 @@
-use crate::error::Result;
+use crate::error::{CiteTrackError, Result};
 use crate::models::{CitingWork, Paper, PaperTopic, ProviderEndpoints};
 use crate::providers::{
     deterministic_citing_work_id, match_fuzzy_title, openalex::is_author_overlap,
@@ -93,7 +93,16 @@ pub async fn enrich_paper_via_s2(
     );
 
     let resp = client.get(&search_url).send().await?;
-    if !resp.status().is_success() {
+    let status = resp.status();
+    if status.as_u16() == 429 || status.as_u16() == 503 {
+        // Surface rate-limiting as an error so the enrichment loop can
+        // short-circuit remaining papers instead of hammering the endpoint.
+        return Err(CiteTrackError::S2RateLimited(format!(
+            "HTTP {}",
+            status.as_u16()
+        )));
+    }
+    if !status.is_success() {
         return Ok(None);
     }
 

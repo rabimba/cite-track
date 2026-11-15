@@ -296,9 +296,11 @@ test.describe.serial('CiteTrack Comprehensive Multi-OS E2E Suite', () => {
     await fmtSelect.selectOption('total_and_h_index');
     await expect(page.getByTestId('menubar-preview-label')).toHaveText('1,436 · h19');
     await fmtSelect.selectOption('delta_only');
-    await expect(page.getByTestId('menubar-preview-label')).toHaveText('+8');
+    // Today-delta semantics: no snapshot captured "today" (mock dates are
+    // historical), so the delta renders 0 and the total renders plain.
+    await expect(page.getByTestId('menubar-preview-label')).toHaveText('0');
     await fmtSelect.selectOption('total_and_delta');
-    await expect(page.getByTestId('menubar-preview-label')).toHaveText('1,436 +8');
+    await expect(page.getByTestId('menubar-preview-label')).toHaveText('1,436');
 
     // Toggle Launch at Login & assert the OS-native autostart entry was written!
     // CITETRACK_AUTOSTART_DIR isolates autostart manifests inside tempDataDir so

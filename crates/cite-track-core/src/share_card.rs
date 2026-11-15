@@ -98,6 +98,7 @@ pub fn generate_share_card_svg(
     profile: &Profile,
     snapshot: &Snapshot,
     analytics: &CitationAnalytics,
+    delta_label: &str,
 ) -> String {
     let p = palette_for(theme);
     let author = xml_escape(&truncate_str(&profile.display_name, 36));
@@ -112,7 +113,7 @@ pub fn generate_share_card_svg(
     let total_str = format_int_thousands(snapshot.total_citations);
     let delta_sign = if analytics.delta_30d >= 0 { "+" } else { "" };
     let delta_str = format!(
-        "{delta_sign}{} (30d)",
+        "{delta_sign}{} ({delta_label})",
         format_int_thousands(analytics.delta_30d)
     );
     let indep_str = format!("{:.1}%", analytics.independent_ratio_pct);
@@ -312,8 +313,9 @@ pub fn render_share_card_png(
     profile: &Profile,
     snapshot: &Snapshot,
     analytics: &CitationAnalytics,
+    delta_label: &str,
 ) -> Result<Vec<u8>> {
-    let svg = generate_share_card_svg(theme, profile, snapshot, analytics);
+    let svg = generate_share_card_svg(theme, profile, snapshot, analytics, delta_label);
     let opt = usvg::Options {
         fontdb: shared_fontdb(),
         ..usvg::Options::default()

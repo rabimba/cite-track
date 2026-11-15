@@ -5,6 +5,7 @@ use crate::providers::{
     openalex::enrich_paper_via_openalex, scholar::fetch_scholar_profile,
     semantic_scholar::enrich_paper_via_s2,
 };
+use chrono::Local;
 use chrono::Utc;
 use reqwest::Client;
 use std::collections::HashMap;
@@ -31,9 +32,11 @@ pub async fn sync_profile_with_date(
 ) -> Result<SyncReport> {
     let settings = db.get_settings()?;
     let now = Utc::now();
+    // Snapshots bucket by the *local* calendar day so "citations gained
+    // today" rolls over at the user's midnight, not UTC's.
     let captured_date = override_date
         .map(|d| d.to_string())
-        .unwrap_or_else(|| now.format("%Y-%m-%d").to_string());
+        .unwrap_or_else(|| Local::now().date_naive().format("%Y-%m-%d").to_string());
     let captured_at = now.to_rfc3339();
 
     let prev_snapshot = db.latest_snapshot(profile_id)?;
@@ -78,6 +81,9 @@ pub async fn sync_profile_with_date(
 
     let mut events: Vec<NotableEvent> = Vec::new();
     let mut new_citations = 0i64;
+    // Warnings accumulated from enrichment (e.g. Semantic Scholar rate
+    // limits) so the scheduler backoff and UI can surface them.
+    let mut enrich_warnings: Vec<String> = Vec::new();
 
     if let Some(prev) = &prev_snapshot {
         let diff = snapshot.total_citations - prev.total_citations;
@@ -194,6 +200,13 @@ pub async fn sync_profile_with_date(
             effective_endpoints.polite_pool_email = Some(email.to_string());
         }
         let current_papers = db.list_papers(profile_id)?;
+        // Polite pacing: unauthenticated Semantic Scholar requests are spaced
+        // out (after the first call), and any rate-limit error pauses S2
+        // enrichment for the rest of the sync cycle (OpenAlex continues).
+        // The pause is also reported as a warning so the scheduler backoff
+        // and the UI can surface it.
+        let mut s2_paused = false;
+        let mut s2_seen = 0usize;
         for paper in current_papers.into_iter().take(15) {
             let needs_enrichment = paper.openalex_work_id.is_none() || paper.recent_delta > 0;
             if !needs_enrichment {
@@ -226,9 +239,36 @@ pub async fn sync_profile_with_date(
                 }
             }
 
-            if let Ok(Some(s2)) =
-                enrich_paper_via_s2(client, endpoints, &paper, &fetched_profile.display_name).await
-            {
+            let s2_result: Result<Option<crate::providers::semantic_scholar::S2Enrichment>> =
+                if s2_paused {
+                    Ok(None)
+                } else {
+                    if s2_seen > 0 {
+                        tokio::time::sleep(Duration::from_millis(400)).await;
+                    }
+                    s2_seen += 1;
+                    match enrich_paper_via_s2(
+                        client,
+                        endpoints,
+                        &paper,
+                        &fetched_profile.display_name,
+                    )
+                    .await
+                    {
+                        Ok(r) => Ok(r),
+                        // Any S2 failure (rate limit, network) pauses the rest
+                        // of this cycle to avoid compounding the problem.
+                        Err(e) => {
+                            s2_paused = true;
+                            enrich_warnings.push(format!(
+                                "Semantic Scholar rate-limited or unreachable; paper enrichment paused ({e})"
+                            ));
+                            tracing::warn!("S2 enrichment paused for this cycle: {e}");
+                            Err(e)
+                        }
+                    }
+                };
+            if let Ok(Some(s2)) = s2_result {
                 s2_id = Some(s2.s2_paper_id);
                 influential = s2.influential_citation_count.max(influential);
                 if merged_topics.is_empty() && !s2.topics.is_empty() {
@@ -274,7 +314,7 @@ pub async fn sync_profile_with_date(
         synced_profiles: 1,
         total_new_citations: new_citations,
         new_notable_events: events,
-        warnings: Vec::new(),
+        warnings: enrich_warnings,
     })
 }
 

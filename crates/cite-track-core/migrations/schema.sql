@@ -40,6 +40,10 @@ CREATE TABLE IF NOT EXISTS snapshots (
     i10_index INTEGER NOT NULL,
     i10_index_5y INTEGER NOT NULL DEFAULT 0,
     yearly_counts_json TEXT NOT NULL DEFAULT '{}',
+    -- Citations total at the first sync of captured_date (local calendar day).
+    -- Fixed for the whole day so same-day re-syncs surface intraday gains;
+    -- NULL on legacy rows (pre v2) and year snapshots.
+    day_open_citations INTEGER,
     UNIQUE(profile_id, captured_date, is_year_snapshot)
 );
 

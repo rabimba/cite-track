@@ -17,3 +17,19 @@
 *.sqlite3-wal
 .DS_Store
 Thumbs.db
+
+# Machine-specific package manager / TLS / env overrides.
+# Corporate proxy configs, custom CA bundles, and registry credentials must
+# never be committed; these stay local to each developer's machine.
+.npmrc
+.cargo/config
+.cargo/config.toml
+.cargo/config.local.toml
+*.pem
+*.crt
+*.cer
+*.p12
+.env
+.env.*
+!.env.example
+

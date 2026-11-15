@@ -8,16 +8,14 @@ use std::path::{Path, PathBuf};
 pub fn format_menu_bar_label(
     format: MenuBarFormat,
     total_citations: i64,
-    delta: i64,
+    delta_today: i64,
     h_index: i64,
 ) -> String {
     let total_str = format_int_thousands(total_citations);
     match format {
         MenuBarFormat::TotalAndDelta => {
-            if delta > 0 {
-                format!("{total_str} +{delta}")
-            } else if delta < 0 {
-                format!("{total_str} {delta}")
+            if delta_today > 0 {
+                format!("{total_str} ↑{delta_today}")
             } else {
                 total_str
             }
@@ -25,20 +23,50 @@ pub fn format_menu_bar_label(
         MenuBarFormat::TotalAndHIndex => format!("{total_str} · h{h_index}"),
         MenuBarFormat::TotalOnly => total_str,
         MenuBarFormat::DeltaOnly => {
-            if delta > 0 {
-                format!("+{delta}")
+            if delta_today > 0 {
+                format!("↑{delta_today}")
             } else {
                 "0".to_string()
             }
         }
         MenuBarFormat::MinimalIconUntilChange => {
-            if delta > 0 {
-                format!("+{delta}")
+            if delta_today > 0 {
+                format!("↑{delta_today}")
             } else {
                 String::new()
             }
         }
     }
+}
+
+/// Honest label for a multi-day delta given the baseline date returned by
+/// `compute_profile_delta_days_with_baseline`: `None` (true full window)
+/// renders `30d`; `Some(baseline)` renders `since YYYY-MM-DD`.
+pub fn delta_label_from_baseline(baseline: Option<NaiveDate>) -> String {
+    baseline
+        .map(|d| format!("since {}", d.format("%Y-%m-%d")))
+        .unwrap_or_else(|| "30d".to_string())
+}
+
+/// Summed today-delta across group members (each member rolls over on its
+/// own last-captured day) and the group's conservative delta label: the
+/// *oldest* member baseline wins, so a group is never labeled `30d` while
+/// any member's history is younger than the full window.
+pub fn group_delta_today_and_label(
+    db: &Database,
+    member_profile_ids: &[String],
+    reference_date: NaiveDate,
+) -> Result<(i64, String)> {
+    let mut delta_today = 0i64;
+    let mut oldest_baseline: Option<NaiveDate> = None;
+    for pid in member_profile_ids {
+        delta_today += db.compute_delta_today(pid, reference_date)?;
+        let (_, baseline) = db.compute_profile_delta_days_with_baseline(pid, 30, reference_date)?;
+        if let Some(b) = baseline {
+            oldest_baseline = Some(oldest_baseline.map_or(b, |cur: NaiveDate| cur.min(b)));
+        }
+    }
+    Ok((delta_today, delta_label_from_baseline(oldest_baseline)))
 }
 
 pub fn build_widget_snapshot(db: &Database, reference_date: NaiveDate) -> Result<WidgetSnapshot> {
@@ -73,10 +101,15 @@ pub fn build_widget_snapshot(db: &Database, reference_date: NaiveDate) -> Result
                 } else {
                     format_int_thousands(gs.delta_30d)
                 };
+                let (group_delta_today, group_delta_label) = group_delta_today_and_label(
+                    db,
+                    &gs.group.member_profile_ids,
+                    reference_date,
+                )?;
                 let menu_bar_text = format_menu_bar_label(
                     settings.menu_bar_format,
                     gs.total_citations,
-                    gs.delta_30d,
+                    group_delta_today,
                     gs.combined_h_index,
                 );
                 return Ok(WidgetSnapshot {
@@ -96,6 +129,8 @@ pub fn build_widget_snapshot(db: &Database, reference_date: NaiveDate) -> Result
                     delta_7d,
                     delta_30d: gs.delta_30d,
                     formatted_delta,
+                    delta_today: group_delta_today,
+                    delta_label: group_delta_label,
                     h_index: gs.combined_h_index,
                     h_index_5y: gs.combined_h_index,
                     i10_index: 0,
@@ -141,6 +176,8 @@ pub fn build_widget_snapshot(db: &Database, reference_date: NaiveDate) -> Result
             delta_7d: 0,
             delta_30d: 0,
             formatted_delta: "+0".to_string(),
+            delta_today: 0,
+            delta_label: "30d".to_string(),
             h_index: 0,
             h_index_5y: 0,
             i10_index: 0,
@@ -194,8 +231,14 @@ pub fn build_widget_snapshot(db: &Database, reference_date: NaiveDate) -> Result
     } else {
         format_int_thousands(analytics.delta_30d)
     };
-    let menu_bar_text =
-        format_menu_bar_label(settings.menu_bar_format, total, analytics.delta_30d, h_idx);
+    let delta_today = db.compute_delta_today(&profile.id, reference_date)?;
+    let (_, delta_baseline) = db.compute_profile_delta_days_with_baseline(
+        &profile.id,
+        30,
+        reference_date,
+    )?;
+    let delta_label = delta_label_from_baseline(delta_baseline);
+    let menu_bar_text = format_menu_bar_label(settings.menu_bar_format, total, delta_today, h_idx);
 
     // Build normalized 8-12 point sparkline from historical snapshots or yearly histogram
     let history = db.list_snapshots(&profile.id)?;
@@ -293,6 +336,8 @@ pub fn build_widget_snapshot(db: &Database, reference_date: NaiveDate) -> Result
         delta_7d: analytics.delta_7d,
         delta_30d: analytics.delta_30d,
         formatted_delta,
+        delta_today,
+        delta_label,
         h_index: h_idx,
         h_index_5y: h_idx_5y,
         i10_index: i10_idx,
@@ -344,4 +389,65 @@ pub fn normalize_sparkline(values: &[i64]) -> Vec<f64> {
         .iter()
         .map(|&v| (((v - min_v) as f64 / span) * 1000.0).round() / 1000.0)
         .collect()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn today_gain_renders_as_arrow_suffix() {
+        assert_eq!(
+            format_menu_bar_label(MenuBarFormat::TotalAndDelta, 414, 1, 11),
+            "414 ↑1"
+        );
+        assert_eq!(
+            format_menu_bar_label(MenuBarFormat::TotalAndDelta, 1_428, 12, 19),
+            "1,428 ↑12"
+        );
+    }
+
+    #[test]
+    fn no_today_gain_renders_plain_total() {
+        // Zero AND negative today-deltas show the plain count: the menu bar
+        // never claims an increase that did not happen today.
+        assert_eq!(
+            format_menu_bar_label(MenuBarFormat::TotalAndDelta, 414, 0, 11),
+            "414"
+        );
+        assert_eq!(
+            format_menu_bar_label(MenuBarFormat::TotalAndDelta, 413, -1, 11),
+            "413"
+        );
+    }
+
+    #[test]
+    fn delta_only_format_uses_arrow_not_plus() {
+        assert_eq!(format_menu_bar_label(MenuBarFormat::DeltaOnly, 414, 2, 11), "↑2");
+        assert_eq!(format_menu_bar_label(MenuBarFormat::DeltaOnly, 414, 0, 11), "0");
+    }
+
+    #[test]
+    fn minimal_icon_format_follows_today_gain() {
+        assert_eq!(
+            format_menu_bar_label(MenuBarFormat::MinimalIconUntilChange, 414, 3, 11),
+            "↑3"
+        );
+        assert_eq!(
+            format_menu_bar_label(MenuBarFormat::MinimalIconUntilChange, 414, 0, 11),
+            ""
+        );
+    }
+
+    #[test]
+    fn other_formats_unaffected_by_today_delta() {
+        assert_eq!(
+            format_menu_bar_label(MenuBarFormat::TotalOnly, 414, 5, 11),
+            "414"
+        );
+        assert_eq!(
+            format_menu_bar_label(MenuBarFormat::TotalAndHIndex, 414, 5, 11),
+            "414 · h11"
+        );
+    }
 }

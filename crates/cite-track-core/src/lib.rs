@@ -24,10 +24,10 @@ use crate::providers::{
 };
 use crate::share_card::{generate_share_card_svg, render_share_card_png};
 use crate::widget_bridge::{
-    build_widget_snapshot, default_widget_snapshot_path, format_menu_bar_label,
-    write_widget_snapshot_atomic,
+    build_widget_snapshot, default_widget_snapshot_path, delta_label_from_baseline,
+    format_menu_bar_label, write_widget_snapshot_atomic,
 };
-use chrono::{NaiveDate, Utc};
+use chrono::{Local, NaiveDate, Utc};
 use reqwest::Client;
 use std::path::Path;
 
@@ -36,6 +36,12 @@ pub struct CiteTrackService {
     db: Database,
     client: Client,
     endpoints: ProviderEndpoints,
+    /// Serializes network syncs so manual, tray, scheduler, and API-triggered
+    /// syncs never interleave (duplicate Scholar hits / DB write races).
+    sync_lock: std::sync::Arc<tokio::sync::Mutex<()>>,
+    /// Shared in-process cooldown after a rate-limit or network failure, so a
+    /// laptop that wakes offline does not hammer Scholar every scheduler tick.
+    rate_limit_backoff_until: std::sync::Arc<std::sync::Mutex<Option<std::time::Instant>>>,
 }
 
 impl CiteTrackService {
@@ -61,6 +67,8 @@ impl CiteTrackService {
             db,
             client,
             endpoints,
+            sync_lock: std::sync::Arc::new(tokio::sync::Mutex::new(())),
+            rate_limit_backoff_until: std::sync::Arc::new(std::sync::Mutex::new(None)),
         })
     }
 
@@ -143,10 +151,11 @@ impl CiteTrackService {
     }
 
     pub async fn sync_all(&self, override_date: Option<&str>) -> Result<SyncReport> {
-        let report =
-            sync_all_profiles(&self.db, &self.client, &self.endpoints, override_date).await?;
-        self.post_sync_side_effects()?;
-        Ok(report)
+        // Manual/UI/API syncs queue behind any in-flight sync instead of
+        // racing it: duplicate Scholar hits and interleaved DB writes are
+        // exactly what the shared lock exists to prevent.
+        let _guard = self.sync_lock.lock().await;
+        self.sync_all_inner(override_date).await
     }
 
     pub async fn sync_profile(
@@ -154,6 +163,7 @@ impl CiteTrackService {
         profile_id: &str,
         override_date: Option<&str>,
     ) -> Result<SyncReport> {
+        let _guard = self.sync_lock.lock().await;
         let report = sync_profile_with_date(
             &self.db,
             &self.client,
@@ -164,6 +174,61 @@ impl CiteTrackService {
         .await?;
         self.post_sync_side_effects()?;
         Ok(report)
+    }
+
+    async fn sync_all_inner(&self, override_date: Option<&str>) -> Result<SyncReport> {
+        let report =
+            sync_all_profiles(&self.db, &self.client, &self.endpoints, override_date).await?;
+        self.post_sync_side_effects()?;
+        Ok(report)
+    }
+
+    /// Auto-sync entry point for background schedulers.
+    ///
+    /// Syncs only when at least one tracked profile is due per the persisted
+    /// `refresh_interval_hours` setting (clamped to >= 1h). Returns `Ok(None)`
+    /// — a no-op — when nothing is due, another sync is already in flight
+    /// (lock held elsewhere), or a previous rate-limit/network failure put the
+    /// service into its polite backoff cooldown. Propagates the `SyncReport`
+    /// when a sync actually ran.
+    pub async fn sync_if_due(&self) -> Result<Option<SyncReport>> {
+        if backoff_active(&self.rate_limit_backoff_until, SYNC_BACKOFF_COOLDOWN) {
+            return Ok(None);
+        }
+
+        // Skip instead of queueing: if a manual/UI sync is running, the
+        // scheduler tick does not need to run a second one behind it.
+        let Ok(_guard) = self.sync_lock.try_lock() else {
+            return Ok(None);
+        };
+
+        // Re-check due-ness under the lock: a manual sync completing between
+        // our first read and the lock acquisition refreshes last_synced_at.
+        let settings = self.db.get_settings()?;
+        let profiles = self.db.list_profiles()?;
+        if profiles.is_empty() {
+            return Ok(None);
+        }
+        let now = Utc::now();
+        let any_due = profiles.iter().any(|p| {
+            is_target_due(p.last_synced_at.as_deref(), settings.refresh_interval_hours, now)
+        });
+        if !any_due {
+            return Ok(None);
+        }
+
+        match self.sync_all_inner(None).await {
+            Ok(rep) => {
+                if report_hit_rate_limit(&rep.warnings) {
+                    arm_backoff(&self.rate_limit_backoff_until);
+                }
+                Ok(Some(rep))
+            }
+            Err(e) => {
+                arm_backoff(&self.rate_limit_backoff_until);
+                Err(e)
+            }
+        }
     }
 
     fn post_sync_side_effects(&self) -> Result<()> {
@@ -204,7 +269,9 @@ impl CiteTrackService {
     }
 
     pub fn get_widget_snapshot(&self, reference_date: Option<NaiveDate>) -> Result<WidgetSnapshot> {
-        let ref_date = reference_date.unwrap_or_else(|| Utc::now().date_naive());
+        // Local calendar day: "today" must roll over at the user's midnight,
+        // not UTC's (which flips mid-afternoon in the Americas).
+        let ref_date = reference_date.unwrap_or_else(|| Local::now().date_naive());
         build_widget_snapshot(&self.db, ref_date)
     }
 
@@ -222,7 +289,9 @@ impl CiteTrackService {
         profile_id_override: Option<&str>,
         reference_date: Option<NaiveDate>,
     ) -> Result<DashboardState> {
-        let ref_date = reference_date.unwrap_or_else(|| Utc::now().date_naive());
+        // Local calendar day: "today" must roll over at the user's midnight,
+        // not UTC's (which flips mid-afternoon in the Americas).
+        let ref_date = reference_date.unwrap_or_else(|| Local::now().date_naive());
         let settings = self.db.get_settings()?;
         let profiles = self.db.list_profiles()?;
         let groups = self.db.list_group_summaries(ref_date)?;
@@ -246,6 +315,8 @@ impl CiteTrackService {
                 latest_snapshot: None,
                 delta_7d: 0,
                 delta_30d: 0,
+                delta_today: 0,
+                delta_label: "30d".to_string(),
                 starred_papers: Vec::new(),
                 recently_cited_papers: Vec::new(),
                 all_papers: Vec::new(),
@@ -263,9 +334,10 @@ impl CiteTrackService {
         let delta_7d = self
             .db
             .compute_profile_delta_days(&active.id, 7, ref_date)?;
-        let delta_30d = self
+        let (delta_30d, delta_30d_baseline) = self
             .db
-            .compute_profile_delta_days(&active.id, 30, ref_date)?;
+            .compute_profile_delta_days_with_baseline(&active.id, 30, ref_date)?;
+        let delta_label = delta_label_from_baseline(delta_30d_baseline);
         let all_papers = self.db.list_papers(&active.id)?;
         let starred_papers: Vec<_> = all_papers
             .iter()
@@ -289,8 +361,9 @@ impl CiteTrackService {
             .map(|s| s.total_citations)
             .unwrap_or(0);
         let h_idx = latest_snapshot.as_ref().map(|s| s.h_index).unwrap_or(0);
+        let delta_today = self.db.compute_delta_today(&active.id, ref_date)?;
         let menu_bar_label =
-            format_menu_bar_label(settings.menu_bar_format, total, delta_30d, h_idx);
+            format_menu_bar_label(settings.menu_bar_format, total, delta_today, h_idx);
 
         Ok(DashboardState {
             active_profile: Some(active),
@@ -299,6 +372,8 @@ impl CiteTrackService {
             latest_snapshot,
             delta_7d,
             delta_30d,
+            delta_today,
+            delta_label,
             starred_papers,
             recently_cited_papers,
             all_papers,
@@ -325,8 +400,17 @@ impl CiteTrackService {
             .db
             .latest_snapshot(profile_id)?
             .ok_or_else(|| CiteTrackError::Parse("No snapshot recorded yet".to_string()))?;
-        let analytics = build_profile_analytics(&self.db, profile_id, Utc::now().date_naive())?;
-        Ok(generate_share_card_svg(theme, &profile, &snap, &analytics))
+        let analytics =
+            build_profile_analytics(&self.db, profile_id, Local::now().date_naive())?;
+        let (_, baseline) = self.db.compute_profile_delta_days_with_baseline(
+            profile_id,
+            30,
+            Local::now().date_naive(),
+        )?;
+        let delta_label = delta_label_from_baseline(baseline);
+        Ok(generate_share_card_svg(
+            theme, &profile, &snap, &analytics, &delta_label,
+        ))
     }
 
     pub fn render_share_card_png_bytes(
@@ -342,8 +426,14 @@ impl CiteTrackService {
             .db
             .latest_snapshot(profile_id)?
             .ok_or_else(|| CiteTrackError::Parse("No snapshot recorded yet".to_string()))?;
-        let analytics = build_profile_analytics(&self.db, profile_id, Utc::now().date_naive())?;
-        render_share_card_png(theme, &profile, &snap, &analytics)
+        let analytics =
+            build_profile_analytics(&self.db, profile_id, Local::now().date_naive())?;
+        let today = Local::now().date_naive();
+        let (_, baseline) = self
+            .db
+            .compute_profile_delta_days_with_baseline(profile_id, 30, today)?;
+        let delta_label = delta_label_from_baseline(baseline);
+        render_share_card_png(theme, &profile, &snap, &analytics, &delta_label)
     }
 
     pub fn export_json(&self) -> Result<String> {
@@ -363,6 +453,57 @@ impl CiteTrackService {
     pub fn export_tenure_markdown(&self, profile_id: &str) -> Result<String> {
         generate_markdown_tenure_report(&self.db, profile_id)
     }
+}
+
+/// Polite cooldown applied after a failed or rate-limited auto-sync attempt.
+/// Manual "Sync Now" always runs immediately; only the scheduler honors this.
+const SYNC_BACKOFF_COOLDOWN: std::time::Duration = std::time::Duration::from_secs(60 * 60);
+
+/// Pure due check: a profile is due when it has never been synced, its stored
+/// timestamp is unparseable, or the configured refresh interval has elapsed.
+/// `interval_hours` is clamped to at least 1 so a bad settings value cannot
+/// turn the scheduler into a request flood.
+pub fn is_target_due(last_synced_at: Option<&str>, interval_hours: u32, now: chrono::DateTime<chrono::Utc>) -> bool {
+    let interval = chrono::Duration::hours(interval_hours.clamp(1, 24 * 30) as i64);
+    let Some(ts) = last_synced_at else {
+        return true;
+    };
+    match chrono::DateTime::parse_from_rfc3339(ts) {
+        Ok(t) => now.signed_duration_since(t.with_timezone(&chrono::Utc)) >= interval,
+        Err(_) => true,
+    }
+}
+
+/// Whether a sync report's warnings indicate a provider rate limit / CAPTCHA
+/// (which must arm the scheduler backoff rather than trigger retries).
+pub fn report_hit_rate_limit(warnings: &[String]) -> bool {
+    warnings
+        .iter()
+        .any(|w| w.to_ascii_lowercase().contains("rate-limited") || w.to_ascii_lowercase().contains("rate limit"))
+}
+
+fn backoff_active(cell: &std::sync::Mutex<Option<std::time::Instant>>, cooldown: std::time::Duration) -> bool {
+    let mut guard = match cell.lock() {
+        Ok(g) => g,
+        Err(p) => p.into_inner(),
+    };
+    match *guard {
+        Some(t) if t.elapsed() < cooldown => true,
+        Some(_) => {
+            // Cooldown expired; clear it so we don't accumulate stale instants.
+            *guard = None;
+            false
+        }
+        None => false,
+    }
+}
+
+fn arm_backoff(cell: &std::sync::Mutex<Option<std::time::Instant>>) {
+    let mut guard = match cell.lock() {
+        Ok(g) => g,
+        Err(p) => p.into_inner(),
+    };
+    *guard = Some(std::time::Instant::now());
 }
 
 pub fn endpoints_from_env() -> ProviderEndpoints {
@@ -486,6 +627,343 @@ mod tests {
 
     fn mini_scholar_html(cites: &str) -> String {
         MINI_SCHOLAR_HTML.replace("CITES", cites)
+    }
+
+    // --- Today-delta semantics (`414 ↑1`) ----------------------------------
+
+    async fn today_sync_service() -> (CiteTrackService, MockServer) {
+        let mock = MockServer::start().await;
+        // NOTE: no /citations mock here — each test mounts its own scoped
+        // total so a later sync can observe a changed count.
+        Mock::given(method("GET"))
+            .and(path("/works"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({ "results": [] })))
+            .mount(&mock)
+            .await;
+        Mock::given(method("GET"))
+            .and(path("/paper/search"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({ "data": [] })))
+            .mount(&mock)
+            .await;
+        let endpoints = ProviderEndpoints {
+            scholar_base_url: mock.uri(),
+            openalex_base_url: mock.uri(),
+            s2_base_url: mock.uri(),
+            polite_pool_email: None,
+        };
+        (CiteTrackService::in_memory(endpoints).unwrap(), mock)
+    }
+
+    /// Mounts a scoped Scholar mock returning `total` citations; active until
+    /// the guard is dropped, so later scoped mocks can observe new totals.
+    async fn scholar_total(
+        mock: &MockServer,
+        total: i64,
+    ) -> wiremock::MockGuard {
+        Mock::given(method("GET"))
+            .and(path("/citations"))
+            .respond_with(
+                ResponseTemplate::new(200).set_body_string(mini_scholar_html(&total.to_string())),
+            )
+            .mount_as_scoped(mock)
+            .await
+    }
+    #[tokio::test]
+    async fn delta_today_counts_intraday_gains_across_same_day_syncs() {
+        let (svc, _mock) = today_sync_service().await;
+        svc.add_profiles_input("TODAY1").unwrap();
+        {
+            let _day1 = scholar_total(&_mock, 414).await;
+            svc.sync_all(Some("2026-11-14")).await.unwrap();
+        }
+        let today = NaiveDate::from_ymd_opt(2026, 11, 14).unwrap();
+
+        // First sync of the day fixes the day-open baseline; no claim yet.
+        assert_eq!(svc.db().compute_delta_today("TODAY1", today).unwrap(), 0);
+
+        // Same-day re-sync with a higher total must surface the intraday gain.
+        {
+            let _later = scholar_total(&_mock, 416).await;
+            svc.sync_all(Some("2026-11-14")).await.unwrap();
+        }
+        assert_eq!(svc.db().compute_delta_today("TODAY1", today).unwrap(), 2);
+    }
+
+    #[tokio::test]
+    async fn delta_today_resets_at_local_midnight_without_a_sync() {
+        let (svc, _mock) = today_sync_service().await;
+        svc.add_profiles_input("TODAY2").unwrap();
+        let _m = scholar_total(&_mock, 414).await;
+        svc.sync_all(Some("2026-11-13")).await.unwrap();
+        // No snapshot captured today (Nov 14): yesterday's gain must not linger.
+        let today = NaiveDate::from_ymd_opt(2026, 11, 14).unwrap();
+        assert_eq!(svc.db().compute_delta_today("TODAY2", today).unwrap(), 0);
+    }
+
+    #[tokio::test]
+    async fn delta_today_uses_last_prior_snapshot_after_multi_day_gap() {
+        let (svc, _mock) = today_sync_service().await;
+        svc.add_profiles_input("TODAY3").unwrap();
+        // Last sync was Nov 8 (413 in real usage); today's wake-up sync sees 414.
+        {
+            let _day_gap = scholar_total(&_mock, 413).await;
+            svc.sync_all(Some("2026-11-08")).await.unwrap();
+        }
+        {
+            let _today = scholar_total(&_mock, 414).await;
+            svc.sync_all(Some("2026-11-14")).await.unwrap();
+        }
+        let today = NaiveDate::from_ymd_opt(2026, 11, 14).unwrap();
+        // The newly discovered gain counts as today's (user's chosen semantics).
+        assert_eq!(svc.db().compute_delta_today("TODAY3", today).unwrap(), 1);
+    }
+
+    #[tokio::test]
+    async fn menu_bar_label_shows_arrow_today_gain_and_plain_total_otherwise() {
+        let (svc, _mock) = today_sync_service().await;
+        svc.add_profiles_input("TODAY4").unwrap();
+        {
+            let _day1 = scholar_total(&_mock, 413).await;
+            svc.sync_all(Some("2026-11-08")).await.unwrap();
+        }
+        {
+            let _today = scholar_total(&_mock, 414).await;
+            svc.sync_all(Some("2026-11-14")).await.unwrap();
+        }
+
+        let today = NaiveDate::from_ymd_opt(2026, 11, 14).unwrap();
+        let snap = build_widget_snapshot(svc.db(), today).unwrap();
+        assert_eq!(snap.menu_bar_text, "414 ↑1");
+
+        // Tomorrow with no sync yet: plain total, no stale delta.
+        let tomorrow = NaiveDate::from_ymd_opt(2026, 11, 15).unwrap();
+        let snap_tomorrow = build_widget_snapshot(svc.db(), tomorrow).unwrap();
+        assert_eq!(snap_tomorrow.menu_bar_text, "414");
+    }
+
+    #[tokio::test]
+    async fn delta_label_is_since_baseline_until_full_30d_window() {
+        let (svc, _mock) = today_sync_service().await;
+        svc.add_profiles_input("TODAY5").unwrap();
+        {
+            let _m1 = scholar_total(&_mock, 413).await;
+            svc.sync_all(Some("2026-10-15")).await.unwrap();
+        }
+        {
+            let _m2 = scholar_total(&_mock, 414).await;
+            svc.sync_all(Some("2026-11-06")).await.unwrap();
+        }
+
+        // Baseline Oct 15 viewed from Nov 6 is a 22-day window: not "30d".
+        let ref_short = NaiveDate::from_ymd_opt(2026, 11, 6).unwrap();
+        let (delta, baseline) = svc
+            .db()
+            .compute_profile_delta_days_with_baseline("TODAY5", 30, ref_short)
+            .unwrap();
+        assert_eq!(delta, 1);
+        assert_eq!(baseline, Some(NaiveDate::from_ymd_opt(2026, 10, 15).unwrap()));
+
+        // From Nov 14 the same baseline is exactly 30 days old: full window.
+        let ref_full = NaiveDate::from_ymd_opt(2026, 11, 14).unwrap();
+        let (delta_full, baseline_full) = svc
+            .db()
+            .compute_profile_delta_days_with_baseline("TODAY5", 30, ref_full)
+            .unwrap();
+        assert_eq!(delta_full, 1);
+        assert_eq!(baseline_full, None, "true 30-day baseline must not be labeled 'since'");
+    }
+
+    #[tokio::test]
+    async fn widget_snapshot_carries_delta_today_and_honest_delta_label() {
+        let (svc, _mock) = today_sync_service().await;
+        svc.add_profiles_input("TODAY6").unwrap();
+        {
+            let _m1 = scholar_total(&_mock, 413).await;
+            svc.sync_all(Some("2026-10-15")).await.unwrap();
+        }
+        {
+            let _m2 = scholar_total(&_mock, 414).await;
+            svc.sync_all(Some("2026-11-06")).await.unwrap();
+        }
+
+        let ref_date = NaiveDate::from_ymd_opt(2026, 11, 6).unwrap();
+        let snap = build_widget_snapshot(svc.db(), ref_date).unwrap();
+        // The Nov 6 sync itself is today's snapshot: 414 vs the day-open
+        // baseline of 413 (Oct 15's total) = +1 today.
+        assert_eq!(snap.delta_today, 1);
+        assert_eq!(snap.delta_label, "since 2026-10-15");
+
+        let state = svc
+            .get_dashboard_state(Some("TODAY6"), Some(ref_date))
+            .unwrap();
+        assert_eq!(state.delta_today, 1);
+        assert_eq!(state.delta_label, "since 2026-10-15");
+    }
+
+    // --- Gap fixes: honest delta labels on groups, time machine, topics ---
+
+    #[test]
+    fn group_summary_carries_honest_delta_label() {
+        let db = Database::open_in_memory().unwrap();
+        db.upsert_profile(&stub_profile("G1")).unwrap();
+        db.upsert_profile(&stub_profile("G2")).unwrap();
+        // G1 has a 30-day-old baseline; G2 only 5 days of history.
+        db.record_snapshot_and_papers(
+            &stub_snapshot("G1", "2026-10-15", 100, &[]),
+            &[],
+        )
+        .unwrap();
+        db.record_snapshot_and_papers(
+            &stub_snapshot("G1", "2026-11-14", 105, &[]),
+            &[],
+        )
+        .unwrap();
+        db.record_snapshot_and_papers(
+            &stub_snapshot("G2", "2026-11-09", 50, &[]),
+            &[],
+        )
+        .unwrap();
+        db.record_snapshot_and_papers(
+            &stub_snapshot("G2", "2026-11-14", 52, &[]),
+            &[],
+        )
+        .unwrap();
+        db.upsert_group(&ProfileGroup {
+            id: "grp1".to_string(),
+            name: "Gap Lab".to_string(),
+            deduplicate_shared_papers: false,
+            member_profile_ids: vec!["G1".to_string(), "G2".to_string()],
+            created_at: "2026-11-01T00:00:00+00:00".to_string(),
+        })
+        .unwrap();
+
+        let ref_date = NaiveDate::from_ymd_opt(2026, 11, 14).unwrap();
+        let summaries = db.list_group_summaries(ref_date).unwrap();
+        assert_eq!(summaries.len(), 1);
+        // G1's delta is a true 30d, but the conservative group rule takes the
+        // OLDEST member baseline: G2's 5-day history must label the group.
+        assert_eq!(summaries[0].delta_label, "since 2026-11-09");
+
+        // With only the full-window member, the label is a clean 30d.
+        db.upsert_group(&ProfileGroup {
+            id: "grp2".to_string(),
+            name: "Full Lab".to_string(),
+            deduplicate_shared_papers: false,
+            member_profile_ids: vec!["G1".to_string()],
+            created_at: "2026-11-01T00:00:00+00:00".to_string(),
+        })
+        .unwrap();
+        let summaries = db.list_group_summaries(ref_date).unwrap();
+        let full = summaries.iter().find(|s| s.group.id == "grp2").unwrap();
+        assert_eq!(full.delta_label, "30d");
+    }
+
+    #[test]
+    fn time_machine_points_carry_delta_labels() {
+        let db = Database::open_in_memory().unwrap();
+        db.upsert_profile(&stub_profile("TM1")).unwrap();
+        db.record_snapshot_and_papers(
+            &stub_snapshot("TM1", "2026-10-15", 100, &[]),
+            &[],
+        )
+        .unwrap();
+        db.record_snapshot_and_papers(
+            &stub_snapshot("TM1", "2026-11-06", 104, &[]),
+            &[],
+        )
+        .unwrap();
+
+        let ref_date = NaiveDate::from_ymd_opt(2026, 11, 6).unwrap();
+        let pts = db
+            .list_time_machine_points_with_labels("TM1", ref_date)
+            .unwrap();
+        let day2 = pts
+            .iter()
+            .find(|p| p.captured_date == "2026-11-06")
+            .expect("day-2 point");
+        // At Nov 6 the only baseline is Oct 15: a 22-day window, not 30d.
+        assert_eq!(day2.delta_label_30d.as_deref(), Some("since 2026-10-15"));
+        // From a later reference date the point's label must be STABLE: the
+        // delta describes the window that existed at that captured date, not
+        // the viewer's today (scrubbing history must not rewrite the past).
+        let ref_full = NaiveDate::from_ymd_opt(2026, 11, 14).unwrap();
+        let pts = db
+            .list_time_machine_points_with_labels("TM1", ref_full)
+            .unwrap();
+        let day2 = pts
+            .iter()
+            .find(|p| p.captured_date == "2026-11-06")
+            .expect("day-2 point");
+        assert_eq!(day2.delta_label_30d.as_deref(), Some("since 2026-10-15"));
+    }
+
+    #[test]
+    fn analytics_carries_honest_delta_label() {
+        let db = Database::open_in_memory().unwrap();
+        db.upsert_profile(&stub_profile("AN1")).unwrap();
+        db.record_snapshot_and_papers(
+            &stub_snapshot("AN1", "2026-11-09", 100, &[]),
+            &[],
+        )
+        .unwrap();
+        db.record_snapshot_and_papers(
+            &stub_snapshot("AN1", "2026-11-14", 103, &[]),
+            &[],
+        )
+        .unwrap();
+        let ref_date = NaiveDate::from_ymd_opt(2026, 11, 14).unwrap();
+        let analytics = build_profile_analytics(&db, "AN1", ref_date).unwrap();
+        assert_eq!(analytics.delta_label, "since 2026-11-09");
+    }
+
+    #[test]
+    fn legacy_v1_database_is_migrated_to_support_delta_today() {        // Simulate a pre-migration database: schema v1 without day_open_citations.
+        let dir = tempfile::tempdir().unwrap();
+        let db_path = dir.path().join("legacy.db");
+        {
+            let conn = rusqlite::Connection::open(&db_path).unwrap();
+            conn.execute_batch(
+                "CREATE TABLE profiles (
+                    id TEXT PRIMARY KEY, display_name TEXT NOT NULL, affiliation TEXT NOT NULL DEFAULT '',
+                    avatar_url TEXT, scholar_url TEXT NOT NULL, openalex_author_id TEXT, s2_author_id TEXT,
+                    orcid TEXT, is_primary INTEGER NOT NULL DEFAULT 0, created_at TEXT NOT NULL, last_synced_at TEXT);
+                 CREATE TABLE snapshots (
+                    id INTEGER PRIMARY KEY AUTOINCREMENT,
+                    profile_id TEXT NOT NULL REFERENCES profiles(id) ON DELETE CASCADE,
+                    captured_date TEXT NOT NULL, captured_at TEXT NOT NULL,
+                    is_year_snapshot INTEGER NOT NULL DEFAULT 0,
+                    total_citations INTEGER NOT NULL, total_citations_5y INTEGER NOT NULL DEFAULT 0,
+                    h_index INTEGER NOT NULL, h_index_5y INTEGER NOT NULL DEFAULT 0,
+                    i10_index INTEGER NOT NULL, i10_index_5y INTEGER NOT NULL DEFAULT 0,
+                    yearly_counts_json TEXT NOT NULL DEFAULT '{}',
+                    UNIQUE(profile_id, captured_date, is_year_snapshot));
+                 CREATE TABLE app_settings (key TEXT PRIMARY KEY, value_json TEXT NOT NULL);
+                 PRAGMA user_version = 1;",
+            )
+            .unwrap();
+            conn.execute(
+                "INSERT INTO profiles (id, display_name, scholar_url, is_primary, created_at)
+                 VALUES ('LEG1', 'Legacy User', 'https://scholar.google.com/citations?user=LEG1', 1, '2026-01-01')",
+                [],
+            )
+            .unwrap();
+            conn.execute(
+                "INSERT INTO snapshots (profile_id, captured_date, captured_at, is_year_snapshot, total_citations, h_index, i10_index)
+                 VALUES ('LEG1', '2026-11-08', '2026-11-08T12:00:00+00:00', 0, 413, 11, 16)",
+                [],
+            )
+            .unwrap();
+        }
+        // Opening must migrate the schema in place without data loss...
+        let db = Database::open(&db_path).unwrap();
+        // ...and the legacy row must still read (fallback: no day_open).
+        assert_eq!(
+            db.compute_delta_today("LEG1", NaiveDate::from_ymd_opt(2026, 11, 8).unwrap())
+                .unwrap(),
+            0
+        );
+        let latest = db.latest_snapshot("LEG1").unwrap().unwrap();
+        assert_eq!(latest.total_citations, 413);
     }
 
     #[test]
@@ -634,7 +1112,7 @@ mod tests {
         let v: i64 = probe
             .query_row("PRAGMA user_version", [], |r| r.get(0))
             .unwrap();
-        assert_eq!(v, 1, "fresh DB must carry schema user_version 1");
+        assert_eq!(v, 2, "fresh DB must carry schema user_version 2");
         drop(probe);
         drop(db);
 
@@ -1227,7 +1705,9 @@ mod tests {
             .get_dashboard_state(Some("ADA01"), Some(ref_day2))
             .unwrap();
         assert_eq!(state2.delta_30d, 7);
-        assert_eq!(state2.menu_bar_label, "105 +7");
+        // Day-2 sync IS today's snapshot: +7 since the day-open baseline
+        // (Day 1's 98) renders with the arrow, not a stale 30-day number.
+        assert_eq!(state2.menu_bar_label, "105 ↑7");
 
         let analytics = state2.analytics.unwrap();
         // Verify OpenAlex + S2 fused citing works & self-citation detection!
@@ -1536,6 +2016,90 @@ mod tests {
         );
     }
 
+    #[tokio::test]
+    async fn s2_rate_limit_short_circuits_enrichment_for_remaining_papers() {
+        let mock = MockServer::start().await;
+
+        // Two distinct papers so enrichment loops twice.
+        Mock::given(method("GET"))
+            .and(path("/citations"))
+            .respond_with(ResponseTemplate::new(200).set_body_string(
+                r#"<html><body><div id="gsc_prf_in">Dr. Two Papers</div>
+                <table id="gsc_a_b">
+                  <tr class="gsc_a_tr"><td class="gsc_a_t"><a class="gsc_a_at" href="/citations?citation_for_view=T:P1">Alpha Benchmark Systems Paper</a></td><td class="gsc_a_c"><a class="gsc_a_ac">7</a></td><td class="gsc_a_y"><span class="gsc_a_h">2024</span></td></tr>
+                  <tr class="gsc_a_tr"><td class="gsc_a_t"><a class="gsc_a_at" href="/citations?citation_for_view=T:P2">Beta Federated Learning Networks Paper</a></td><td class="gsc_a_c"><a class="gsc_a_ac">5</a></td><td class="gsc_a_y"><span class="gsc_a_h">2025</span></td></tr>
+                </table></body></html>"#
+            ))
+            .mount(&mock)
+            .await;
+
+        Mock::given(method("GET"))
+            .and(path("/works"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({ "results": [] })))
+            .mount(&mock)
+            .await;
+
+        // S2 rate-limits the very first search; remaining papers must not
+        // keep hammering the endpoint within the same sync cycle.
+        Mock::given(method("GET"))
+            .and(path("/paper/search"))
+            .respond_with(ResponseTemplate::new(429))
+            .expect(1)
+            .mount(&mock)
+            .await;
+
+        let endpoints = ProviderEndpoints {
+            scholar_base_url: mock.uri(),
+            openalex_base_url: mock.uri(),
+            s2_base_url: mock.uri(),
+            polite_pool_email: None,
+        };
+        let svc = CiteTrackService::in_memory(endpoints).unwrap();
+        svc.add_profiles_input("S2T01").unwrap();
+        let rep = svc.sync_profile("S2T01", None).await.unwrap();
+        assert_eq!(rep.synced_profiles, 1);
+
+        // Verifies every mounted expect(): the S2 search endpoint was hit
+        // exactly once despite two papers awaiting enrichment.
+        mock.verify().await;
+    }
+
+    #[tokio::test]
+    async fn sync_if_due_skips_while_manual_sync_in_flight() {
+        let mock = MockServer::start().await;
+        Mock::given(method("GET"))
+            .and(path("/citations"))
+            .respond_with(
+                ResponseTemplate::new(200)
+                    .set_body_string(mini_scholar_html("3"))
+                    .set_delay(std::time::Duration::from_millis(600)),
+            )
+            .mount(&mock)
+            .await;
+        let endpoints = ProviderEndpoints {
+            scholar_base_url: mock.uri(),
+            openalex_base_url: mock.uri(),
+            s2_base_url: mock.uri(),
+            polite_pool_email: None,
+        };
+        let svc = CiteTrackService::in_memory(endpoints).unwrap();
+        svc.add_profiles_input("LOCK01").unwrap();
+
+        // A manual sync is running (holds the shared sync lock)...
+        let manual_svc = svc.clone();
+        let manual = tokio::spawn(async move { manual_svc.sync_all(None).await });
+        tokio::time::sleep(std::time::Duration::from_millis(150)).await;
+
+        // ...so a concurrent scheduler tick must skip, not run a second sync.
+        let res = svc.sync_if_due().await.unwrap();
+        assert!(
+            res.is_none(),
+            "sync_if_due must skip while a manual sync holds the lock"
+        );
+
+        manual.await.unwrap().unwrap();
+    }
+
     #[test]
     fn normalizes_doi_and_rejects_unsafe_url_schemes() {
         use crate::providers::normalize_doi_or_http_url;
@@ -1554,5 +2118,62 @@ mod tests {
         assert_eq!(normalize_doi_or_http_url("javascript:alert(1)"), None);
         assert_eq!(normalize_doi_or_http_url("file:///C:/Windows/win.ini"), None);
         assert_eq!(normalize_doi_or_http_url("https://evil.com/a b"), None);
+    }
+
+    // --- Auto-sync due logic ----------------------------------------------
+
+    #[test]
+    fn is_target_due_flags_never_synced_profiles() {
+        assert!(is_target_due(None, 24, Utc::now()));
+    }
+
+    #[test]
+    fn is_target_due_respects_refresh_interval() {
+        let now = Utc::now();
+        let fresh = (now - chrono::Duration::hours(2)).to_rfc3339();
+        let stale = (now - chrono::Duration::hours(25)).to_rfc3339();
+        assert!(!is_target_due(Some(&fresh), 24, now));
+        assert!(is_target_due(Some(&stale), 24, now));
+    }
+
+    #[test]
+    fn is_target_due_clamps_zero_interval_to_one_hour() {
+        let now = Utc::now();
+        let one_minute_ago = (now - chrono::Duration::minutes(1)).to_rfc3339();
+        let two_hours_ago = (now - chrono::Duration::hours(2)).to_rfc3339();
+        assert!(!is_target_due(Some(&one_minute_ago), 0, now));
+        assert!(is_target_due(Some(&two_hours_ago), 0, now));
+    }
+
+    #[test]
+    fn is_target_due_treats_unparseable_timestamp_as_due() {
+        assert!(is_target_due(Some("not-a-date"), 24, Utc::now()));
+    }
+
+    #[test]
+    fn report_hit_rate_limit_matches_warning_text() {
+        assert!(report_hit_rate_limit(&[
+            "Profile x: Scholar rate-limited (HTTP status 429)".to_string()
+        ]));
+        assert!(report_hit_rate_limit(&[
+            "Profile x: sync failed: rate limit exceeded".to_string()
+        ]));
+        assert!(!report_hit_rate_limit(&["Profile x: sync failed: boom".to_string()]));
+        assert!(!report_hit_rate_limit(&[]));
+    }
+
+    #[tokio::test]
+    async fn sync_if_due_is_noop_without_profiles() {
+        let svc = CiteTrackService::in_memory(ProviderEndpoints::default()).unwrap();
+        assert!(svc.sync_if_due().await.unwrap().is_none());
+    }
+
+    #[tokio::test]
+    async fn sync_if_due_skips_freshly_synced_profiles() {
+        let svc = CiteTrackService::in_memory(ProviderEndpoints::default()).unwrap();
+        let mut p = stub_profile("TEST1");
+        p.last_synced_at = Some(Utc::now().to_rfc3339());
+        svc.db().upsert_profile(&p).unwrap();
+        assert!(svc.sync_if_due().await.unwrap().is_none());
     }
 }

@@ -111,7 +111,7 @@ export const YearlyHistogramSvg: React.FC<{
 
 const TOPIC_PALETTE = ['#0ea5e9', '#10b981', '#6366f1', '#f59e0b', '#ec4899', '#14b8a6'];
 
-export const TopicMomentumTreemap: React.FC<{ topics: TopicMomentum[] }> = ({ topics }) => {
+export const TopicMomentumTreemap: React.FC<{ topics: TopicMomentum[]; deltaLabel?: string }> = ({ topics, deltaLabel }) => {
   const items = topics.slice(0, 6);
   if (items.length === 0) {
     return <div style={{ color: 'var(--fg-muted)', fontSize: 13 }}>Sync a profile to visualize research topic momentum.</div>;
@@ -200,7 +200,7 @@ export const TopicMomentumTreemap: React.FC<{ topics: TopicMomentum[] }> = ({ to
               fontWeight="700"
               fill="var(--emerald-text)"
             >
-              +{c.topic.delta_30d} in 30d ({c.topic.share_pct}%)
+              +{c.topic.delta_30d} in {deltaLabel || '30d'} ({c.topic.share_pct}%)
             </text>
           )}
         </g>

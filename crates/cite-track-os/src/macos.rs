@@ -24,6 +24,11 @@ pub fn sync_macos_widgetkit_container(snapshot: &WidgetSnapshot) -> std::io::Res
         std::fs::write(&tmp, serde_json::to_vec_pretty(snapshot)?)?;
         std::fs::rename(&tmp, &path)?;
     }
+    // Best-effort: nudge WidgetKit so the menu bar widget reflects the fresh
+    // snapshot on the next timeline evaluation instead of waiting out the
+    // full 30-minute reload window.
+    #[cfg(target_os = "macos")]
+    imp::notify_widgetkit_reload();
     Ok(())
 }
 
@@ -31,6 +36,35 @@ pub fn sync_macos_widgetkit_container(snapshot: &WidgetSnapshot) -> std::io::Res
 pub mod imp {
     use objc2::msg_send;
     use objc2::runtime::AnyObject;
+
+    /// Distributed notification posted whenever widget_snapshot.json changes.
+    /// The WidgetKit extension observes it to reload timelines promptly.
+    pub const SNAPSHOT_DISTRIBUTED_NOTIFICATION: &str = "org.citetrack.app.snapshot-updated";
+
+    /// Posts `SNAPSHOT_DISTRIBUTED_NOTIFICATION` via NSDistributedNotificationCenter.
+    /// Best-effort only: silently skips when Foundation isn't loaded in this
+    /// process (e.g. the CLI binary before any AppKit/Foundation use).
+    pub fn notify_widgetkit_reload() {
+        use objc2::runtime::AnyClass;
+        use objc2_foundation::NSString;
+        unsafe {
+            let Some(center_cls) = AnyClass::get("NSDistributedNotificationCenter") else {
+                return;
+            };
+            let center: *mut AnyObject = msg_send![center_cls, defaultCenter];
+            if center.is_null() {
+                return;
+            }
+            let name = NSString::from_str(SNAPSHOT_DISTRIBUTED_NOTIFICATION);
+            let _: () = msg_send![
+                center,
+                postNotificationName: &*name,
+                object: std::ptr::null_mut::<AnyObject>(),
+                userInfo: std::ptr::null_mut::<AnyObject>(),
+                deliverImmediately: true,
+            ];
+        }
+    }
 
     #[link(name = "CoreGraphics", kind = "framework")]
     extern "C" {

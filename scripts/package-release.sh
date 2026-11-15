@@ -272,21 +272,31 @@ package_macos() {
     cp target/release/citetrack "$STAGE_ROOT/macos-bin/citetrack"
   fi
 
-  local tauri_build_args=(--bundles app,dmg)
-  [[ ${#tauri_target_args[@]} -gt 0 ]] && tauri_build_args=("${tauri_target_args[@]}" "${tauri_build_args[@]}")
-  npx tauri build "${tauri_build_args[@]}" -- --features custom-protocol
-
-  local dmg_src
-  dmg_src="$(find target -path "*/release/bundle/dmg/*.dmg" | head -n 1 || true)"
-  if [[ -n "$dmg_src" ]]; then
-    cp "$dmg_src" "$OUT_DIR/CiteTrack_${VERSION}_macos.dmg"
-  fi
+  local tauri_build_args=(--bundles app)
+  # Build only the .app first: the WidgetKit extension must be embedded (and
+  # both re-signed) BEFORE the .dmg is produced, otherwise the shipped DMG
+  # installs an app whose widgets are missing.
+  # `${tauri_target_args[@]+"..."}" guards empty-array expansion under
+  # `set -u` on macOS's stock bash 3.2.
+  npx tauri build ${tauri_target_args[@]+"${tauri_target_args[@]}"} "${tauri_build_args[@]}" -- --features custom-protocol
 
   local app_src
   app_src="$(find target -path "*/release/bundle/macos/*.app" -maxdepth 5 | head -n 1 || true)"
   if [[ -n "$app_src" && -x "$ROOT_DIR/scripts/build-macos-widget.sh" ]]; then
     "$ROOT_DIR/scripts/build-macos-widget.sh" "$app_src"
   fi
+
+  if [[ -n "$app_src" ]]; then
+    # Produce the DMG from the already-extended, already-signed .app.
+    local dmg_stage="$STAGE_ROOT/dmg-stage"
+    rm -rf "$dmg_stage"
+    mkdir -p "$dmg_stage"
+    cp -R "$app_src" "$dmg_stage/"
+    hdiutil create -volname "CiteTrack" -srcfolder "$dmg_stage" -ov -format UDZO \
+      "$OUT_DIR/CiteTrack_${VERSION}_macos.dmg" >/dev/null
+    rm -rf "$dmg_stage"
+  fi
+
   local mac_pkg_name="citetrack-${VERSION}-macos"
   mkdir -p "$STAGE_ROOT/$mac_pkg_name"
   if [[ -n "$app_src" ]]; then

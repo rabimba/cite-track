@@ -78,9 +78,18 @@ export async function fetchWidgetSnapshot(): Promise<WidgetSnapshot> {
   return res.json();
 }
 
-export async function addProfiles(input: string, syncImmediately = true): Promise<Profile[]> {
+export interface AddProfilesResult {
+  profiles: Profile[];
+  sync_error: string | null;
+  warnings: string[];
+}
+
+export async function addProfiles(
+  input: string,
+  syncImmediately = true,
+): Promise<AddProfilesResult> {
   if (isTauri()) {
-    return tauriInvoke<Profile[]>('cmd_add_profiles', { input, syncImmediately });
+    return tauriInvoke<AddProfilesResult>('cmd_add_profiles', { input, syncImmediately });
   }
   const res = await fetch('/api/profiles/add', {
     method: 'POST',
