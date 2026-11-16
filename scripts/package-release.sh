@@ -181,6 +181,12 @@ set -euo pipefail
 HERE="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 PREFIX="${PREFIX:-$HOME/.local}"
 
+# Replace (rather than merge into) the extension/plasmoid directories so files
+# removed or renamed in a newer release cannot linger and break the panel
+# integration after an upgrade.
+rm -rf "$PREFIX/share/gnome-shell/extensions/citetrack@citetrack.org" \
+       "$PREFIX/share/plasma/plasmoids/org.citetrack.plasmoid"
+
 mkdir -p "$PREFIX/bin" \
   "$PREFIX/share/icons/hicolor/256x256/apps" \
   "$PREFIX/share/applications" \
@@ -303,6 +309,19 @@ package_macos() {
     cp -R "$app_src" "$STAGE_ROOT/$mac_pkg_name/"
   fi
   install -m 0755 "$STAGE_ROOT/macos-bin/citetrack" "$STAGE_ROOT/$mac_pkg_name/citetrack"
+
+  cat > "$STAGE_ROOT/$mac_pkg_name/uninstall.sh" <<'EOF'
+#!/usr/bin/env bash
+set -euo pipefail
+if command -v osascript >/dev/null 2>&1; then
+  osascript -e 'tell application "CiteTrack" to quit' >/dev/null 2>&1 || true
+fi
+rm -rf "/Applications/CiteTrack.app"
+rm -f "$HOME/.local/bin/citetrack"
+echo "✅ Removed CiteTrack.app and the citetrack CLI (local SQLite data in ~/Library/Application Support/CiteTrack was preserved)."
+EOF
+  chmod 0755 "$STAGE_ROOT/$mac_pkg_name/uninstall.sh"
+
   tar -C "$STAGE_ROOT" -czf "$OUT_DIR/${mac_pkg_name}.tar.gz" "$mac_pkg_name"
 }
 
@@ -349,6 +368,30 @@ if (Test-Path $DesktopExe) {
     }
 }
 Write-Host "Installed CiteTrack to $Dest (Start Menu shortcut created; run 'cite-track.exe' or 'citetrack.exe serve-studio')"
+EOF
+}
+
+write_windows_uninstall_ps1() {
+  local out_file="$1"
+  cat > "$out_file" <<'EOF'
+$ErrorActionPreference = "Stop"
+$Running = Get-Process -Name "cite-track", "citetrack" -ErrorAction SilentlyContinue
+if ($Running) {
+    $Running | Stop-Process -Force -ErrorAction SilentlyContinue
+    $Running | Wait-Process -Timeout 5 -ErrorAction SilentlyContinue
+    Start-Sleep -Milliseconds 400
+}
+$Dest = Join-Path $env:LOCALAPPDATA "Programs\CiteTrack"
+Remove-Item -Recurse -Force -ErrorAction SilentlyContinue $Dest
+$StartMenuShortcut = Join-Path $env:APPDATA "Microsoft\Windows\Start Menu\Programs\CiteTrack.lnk"
+Remove-Item -Force -ErrorAction SilentlyContinue $StartMenuShortcut
+$UserPath = [Environment]::GetEnvironmentVariable("Path", "User")
+if ($UserPath) {
+    $DestEscaped = [regex]::Escape($Dest)
+    $NewPath = (($UserPath -split ";") | Where-Object { $_ -and ($_ -notmatch "^${DestEscaped}$") }) -join ";"
+    [Environment]::SetEnvironmentVariable("Path", $NewPath, "User")
+}
+Write-Host "Removed CiteTrack from $Dest (local data in %LOCALAPPDATA%\CiteTrack was preserved)."
 EOF
 }
 
@@ -404,6 +447,7 @@ package_windows_target() {
   fi
   cp README.md "$win_zip_dir/README.md"
   write_windows_install_ps1 "$win_zip_dir/install.ps1"
+  write_windows_uninstall_ps1 "$win_zip_dir/uninstall.ps1"
   if command -v 7z >/dev/null 2>&1; then
     (cd "$STAGE_ROOT" && 7z a -tzip "$OUT_DIR/${win_zip_name}.zip" "$win_zip_name" >/dev/null)
   elif command -v zip >/dev/null 2>&1; then
@@ -446,6 +490,7 @@ package_windows_cross_from_linux() {
     cp "target/${win_target}/release/citetrack.exe" "$STAGE_ROOT/$win_dir/citetrack.exe"
     cp README.md "$STAGE_ROOT/$win_dir/README.md"
     write_windows_install_ps1 "$STAGE_ROOT/$win_dir/install.ps1"
+    write_windows_uninstall_ps1 "$STAGE_ROOT/$win_dir/uninstall.ps1"
     (cd "$STAGE_ROOT" && zip -q -r "$OUT_DIR/${win_dir}.zip" "$win_dir")
   done
 }

@@ -1,4 +1,4 @@
-.PHONY: all build package package-all install-local test test-core test-e2e-linux test-e2e-tauri test-windows-cross test-playwright test-e2e-live test-e2e-all check-macos check-windows-arm64 clean
+.PHONY: all build package package-all install-local test test-core test-install test-e2e-linux test-e2e-tauri test-windows-cross test-playwright test-e2e-live test-e2e-all check-macos check-windows-arm64 clean
 
 all: build test
 
@@ -18,6 +18,10 @@ install-local:
 
 test-core:
 	cargo test --workspace
+
+test-install:
+	./scripts/package-release.sh
+	./scripts/test-install-uninstall.sh
 
 check-macos:
 	rustup target add aarch64-apple-darwin

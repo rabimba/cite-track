@@ -56,6 +56,19 @@ Installs to `%LOCALAPPDATA%\Programs\CiteTrack`, adds it to your user `PATH`, an
 gnome-extensions install --force citetrack@citetrack.org.shell-extension.zip
 ```
 
+### Uninstalling
+
+Reinstalling always replaces the previous version cleanly — no stale files from older releases are left behind. To remove CiteTrack entirely:
+
+- **One-line installer**: `./install.sh --uninstall` (macOS/Linux) or `.\install.ps1 -Uninstall` (Windows).
+- **Linux `.deb`**: `sudo apt remove citetrack`.
+- **Linux tarball**: run `./uninstall.sh` from the extracted `citetrack-<version>-linux-*` directory (honours `PREFIX` for custom prefixes).
+- **macOS tarball**: run `./uninstall.sh` from the extracted `citetrack-<version>-macos` directory.
+- **Windows `.exe` / `.msi`**: use **Settings → Apps → Installed apps** (or *Add/Remove Programs*).
+- **Windows `.zip`**: run `uninstall.ps1` from the extracted folder.
+
+All uninstallers preserve your local SQLite data (`~/.local/share/CiteTrack` on Linux, `~/Library/Application Support/CiteTrack` on macOS, `%LOCALAPPDATA%\CiteTrack` on Windows).
+
 ---
 
 ## Creating Redistributable Packages
