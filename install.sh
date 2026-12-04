@@ -33,8 +33,16 @@ while [[ $# -gt 0 ]]; do
     --release) MODE="release"; shift ;;
     --from-source) MODE="source"; shift ;;
     --uninstall) MODE="uninstall"; shift ;;
-    --version) VERSION="${2#v}"; shift 2 ;;
-    --prefix) PREFIX="$2"; shift 2 ;;
+    --version)
+      [[ $# -ge 2 ]] || die "--version requires a tag (e.g. v0.1.0)"
+      VERSION="${2#v}"
+      shift 2
+      ;;
+    --prefix)
+      [[ $# -ge 2 ]] || die "--prefix requires a directory path"
+      PREFIX="$2"
+      shift 2
+      ;;
     -y|--yes) ASSUME_YES=1; shift ;;
     -h|--help)
       sed -n '2,16p' "$0" | sed 's/^# \{0,1\}//'
@@ -95,7 +103,7 @@ do_uninstall() {
   quit_running_app
   if [[ "$OS" == Darwin ]]; then
     rm -rf /Applications/CiteTrack.app
-    rm -f "$HOME/.local/bin/citetrack"
+    rm -f "$PREFIX/bin/citetrack" "$HOME/.local/bin/citetrack"
   else
     rm -f "$PREFIX/bin/cite-track" "$PREFIX/bin/cite-track-linux-widget" "$PREFIX/bin/citetrack"
     rm -f "$PREFIX/share/applications/org.citetrack.App.desktop" "$PREFIX/share/applications/org.citetrack.Widget.desktop"
@@ -116,10 +124,62 @@ fi
 
 have() { command -v "$1" >/dev/null 2>&1; }
 
+ensure_build_tools_in_path() {
+  if ! have cargo && [[ -x "$HOME/.cargo/bin/cargo" ]]; then
+    PATH="$HOME/.cargo/bin:$PATH"
+  fi
+  if ! have node; then
+    local nvm_root="${NVM_DIR:-$HOME/.nvm}"
+    local default_alias=""
+    if [[ -r "$nvm_root/alias/default" ]]; then
+      default_alias="$(tr -d '[:space:]' < "$nvm_root/alias/default")"
+      default_alias="${default_alias#v}"
+      if [[ -n "$default_alias" && -x "$nvm_root/versions/node/v${default_alias}/bin/node" ]]; then
+        PATH="$nvm_root/versions/node/v${default_alias}/bin:$PATH"
+      fi
+    fi
+  fi
+  if ! have node; then
+    local cand
+    for cand in "$HOME/.nvm/versions/node"/*/bin /opt/homebrew/bin /usr/local/bin; do
+      if [[ -x "$cand/node" ]]; then
+        PATH="$cand:$PATH"
+      fi
+    done
+  fi
+  export PATH
+}
+
+register_macos_app() {
+  local app_path="/Applications/CiteTrack.app"
+  local lsreg="/System/Library/Frameworks/CoreServices.framework/Frameworks/LaunchServices.framework/Support/lsregister"
+  if [[ -x "$lsreg" ]]; then
+    "$lsreg" -f "$app_path" 2>/dev/null || true
+  fi
+  local appex_path="$app_path/Contents/PlugIns/CiteTrackWidgets.appex"
+  if [[ -d "$appex_path" ]] && have pluginkit; then
+    local app_id appex_id
+    app_id="$(/usr/libexec/PlistBuddy -c 'Print :CFBundleIdentifier' "$app_path/Contents/Info.plist" 2>/dev/null || echo org.citetrack.app)"
+    appex_id="${app_id}.widgets"
+    pluginkit -a "$appex_path" 2>/dev/null || true
+    pluginkit -e use -i "$appex_id" 2>/dev/null || true
+  fi
+}
+
 build_from_source() {
   log "Building CiteTrack from source (this needs rustup + node)…"
+  ensure_build_tools_in_path
   have cargo || die "cargo not found — install Rust via https://rustup.rs"
   have node || die "node not found — install Node.js 20+"
+  have npm || die "npm not found — install Node.js 20+"
+  if [[ ! -x "$SCRIPT_DIR/node_modules/.bin/vite" ]] || { [[ "$OS" == Darwin ]] && [[ ! -x "$SCRIPT_DIR/node_modules/.bin/tauri" ]]; }; then
+    log "Installing Node.js dependencies…"
+    if [[ -f "$SCRIPT_DIR/package-lock.json" ]]; then
+      (cd "$SCRIPT_DIR" && npm ci)
+    else
+      (cd "$SCRIPT_DIR" && npm install)
+    fi
+  fi
   (cd "$SCRIPT_DIR" && npm run ui:build >/dev/null)
   (cd "$SCRIPT_DIR" && cargo build --release -p cite-track-cli)
   case "$OS" in
@@ -162,10 +222,11 @@ install_release() {
       hdiutil detach "$tmp/mnt" -quiet || true
       # Ad-hoc signed local build: clear quarantine so Gatekeeper does not block.
       xattr -r -d com.apple.quarantine /Applications/CiteTrack.app 2>/dev/null || true
-      mkdir -p "$HOME/.local/bin"
+      register_macos_app
+      mkdir -p "$PREFIX/bin"
       local cli_bin="/Applications/CiteTrack.app/Contents/MacOS/citetrack"
       if [[ -f "$cli_bin" ]]; then
-        ln -sfn "$cli_bin" "$HOME/.local/bin/citetrack"
+        ln -sfn "$cli_bin" "$PREFIX/bin/citetrack"
       fi
       ;;
     Linux*)
@@ -203,14 +264,20 @@ install_local_build() {
       [[ -n "$app_src" ]] || die "Tauri .app bundle not found — did the build succeed?"
       quit_running_app
       if [[ -x "$SCRIPT_DIR/scripts/build-macos-widget.sh" ]]; then
-        "$SCRIPT_DIR/scripts/build-macos-widget.sh" "$app_src"
+        if ! "$SCRIPT_DIR/scripts/build-macos-widget.sh" "$app_src"; then
+          warn "Swift WidgetKit extension build failed — continuing without desktop WidgetKit extension (menu bar, Quick Card, Studio & CLI still work)"
+          codesign --force --sign - "$app_src" >/dev/null 2>&1 || true
+        fi
+      else
+        codesign --force --sign - "$app_src" >/dev/null 2>&1 || true
       fi
       rm -rf /Applications/CiteTrack.app
       cp -R "$app_src" /Applications/
       xattr -r -d com.apple.quarantine /Applications/CiteTrack.app 2>/dev/null || true
-      mkdir -p "$HOME/.local/bin"
+      register_macos_app
+      mkdir -p "$PREFIX/bin"
       [[ -f "$SCRIPT_DIR/target/release/citetrack" ]] && \
-        install -m 0755 "$SCRIPT_DIR/target/release/citetrack" "$HOME/.local/bin/citetrack"
+        install -m 0755 "$SCRIPT_DIR/target/release/citetrack" "$PREFIX/bin/citetrack"
       ;;
     Linux*)
       quit_running_app
@@ -252,7 +319,10 @@ EOF
 
 case "$MODE" in
   release)
-    [[ -z "$VERSION" ]] && die "--release needs --version (or leave it off for auto)"
+    if [[ -z "$VERSION" ]]; then
+      VERSION="$(curl -fsSL --max-time 10 "https://api.github.com/repos/${REPO}/releases/latest" 2>/dev/null | grep -m1 '"tag_name":' | sed -E 's/.*"v([^"]+)".*/\1/' || true)"
+      [[ -n "$VERSION" ]] || die "Could not determine the latest release — pass --version vX.Y.Z"
+    fi
     install_release "$VERSION"
     ;;
   source)
@@ -274,7 +344,7 @@ case "$MODE" in
     elif [[ "$IN_REPO" == 1 ]]; then
       install_release "$VERSION" || { warn "Release v$VERSION not found; building from source"; build_from_source; install_local_build; }
     else
-      VERSION="$(curl -fsSL --max-time 10 "https://api.github.com/repos/${REPO}/releases/latest" 2>/dev/null | grep -m1 '"tag_name":' | sed -E 's/.*"v([^"]+)".*/\1/')"
+      VERSION="$(curl -fsSL --max-time 10 "https://api.github.com/repos/${REPO}/releases/latest" 2>/dev/null | grep -m1 '"tag_name":' | sed -E 's/.*"v([^"]+)".*/\1/' || true)"
       [[ -n "$VERSION" ]] || die "Could not determine the latest release — pass --version vX.Y.Z"
       install_release "$VERSION"
     fi
@@ -284,3 +354,6 @@ esac
 launch_app
 echo "✅ CiteTrack installed. Menu bar count appears within ~15 seconds."
 echo "   Open Analytics Studio from the menu bar for settings."
+if [[ -x "$PREFIX/bin/citetrack" ]] && [[ ":$PATH:" != *":$PREFIX/bin:"* ]]; then
+  echo "   Add $PREFIX/bin to your PATH to run 'citetrack' from the terminal."
+fi

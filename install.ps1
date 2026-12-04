@@ -99,6 +99,9 @@ function Build-FromSource {
     Write-Step "Building CiteTrack from source (needs rustup + node)..."
     Push-Location $RootDir
     try {
+        if (-not (Test-Path (Join-Path $RootDir "node_modules\.bin\vite.cmd"))) {
+            if (Test-Path (Join-Path $RootDir "package-lock.json")) { npm ci } else { npm install }
+        }
         npm run ui:build
         cargo build --release -p cite-track-cli
         # Desktop app bundle (NSIS) is optional for dev; raw exes suffice.

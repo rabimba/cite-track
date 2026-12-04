@@ -288,8 +288,15 @@ package_macos() {
 
   local app_src
   app_src="$(find target -path "*/release/bundle/macos/*.app" -maxdepth 5 | head -n 1 || true)"
-  if [[ -n "$app_src" && -x "$ROOT_DIR/scripts/build-macos-widget.sh" ]]; then
-    "$ROOT_DIR/scripts/build-macos-widget.sh" "$app_src"
+  if [[ -n "$app_src" ]]; then
+    # Bundle the CLI inside CiteTrack.app/Contents/MacOS so DMG installs via
+    # install.sh can symlink ~/.local/bin/citetrack directly into the app bundle.
+    install -m 0755 "$STAGE_ROOT/macos-bin/citetrack" "$app_src/Contents/MacOS/citetrack"
+    if [[ -x "$ROOT_DIR/scripts/build-macos-widget.sh" ]]; then
+      "$ROOT_DIR/scripts/build-macos-widget.sh" "$app_src"
+    else
+      codesign --force --sign - "$app_src"
+    fi
   fi
 
   if [[ -n "$app_src" ]]; then
